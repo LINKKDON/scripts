@@ -2,6 +2,12 @@
 #!desc=去广告 / 恢复歌手·专辑列表 / 去随机播放 + premium 属性改写 + 进度条解锁
 #!homepage=https://github.com/LINKKDON/scripts
 
+[Rule]
+# QUIC 走 UDP 443，不经过 HTTP MITM，会让脚本完全空转；拒绝后客户端自动回退 TCP
+AND,((DOMAIN-SUFFIX,spotify.com),(PROTOCOL,QUIC)),REJECT
+# 遥测端点，与解锁无关但会拖慢启动
+DOMAIN,aet.spotify.com,REJECT
+
 [Script]
 # 请求阶段：删条件头（避免 304 绕过改写）、platform=iphone 改 ipad（恢复完整列表）
 spotify-req = type=http-request, pattern=^https:\/\/(spclient\.wg\.spotify\.com|[a-z0-9-]*-spclient\.spotify\.com)(:\d+)?\/(user-customization-service\/v1\/customize|bootstrap\/v1\/bootstrap|artistview\/v1\/artist|album-entity-view\/v2\/album), script-path=https://cdn.jsdelivr.net/gh/LINKKDON/scripts@main/js/spotify-sr.js, timeout=30
