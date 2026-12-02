@@ -5,6 +5,12 @@ const spotifyJson = {"options":{"java_package":"com.smile.spotify.model"},"neste
 (function () {
   var VERSION = "2026-12-02.1";
 
+  /* ---------- 日志：请求阶段也可能抛错，必须先于 done() 定义 ---------- */
+  var LOG_TAG = "spotify-sr";
+  var log = function () {
+    try { console.log.apply(console, [LOG_TAG].concat([].slice.call(arguments))); } catch (e) {}
+  };
+
   /* ---------- $done 幂等：防止 finish 抛错后 catch 再调一次 ---------- */
   var finished = false;
   function done(o) {
@@ -66,9 +72,9 @@ const spotifyJson = {"options":{"java_package":"com.smile.spotify.model"},"neste
   /* ================= A. 请求阶段 ================= */
   if (!hasResp) {
     try {
-      var url = ($request && $request.url) || "";
+      var url = (typeof $request !== "undefined" && $request && $request.url) || "";
       var headers = {};
-      var src = ($request && $request.headers) || {};
+      var src = (typeof $request !== "undefined" && $request && $request.headers) || {};
       for (var k in src) if (Object.prototype.hasOwnProperty.call(src, k)) headers[k] = src[k];
 
       var removed = [];
@@ -109,10 +115,6 @@ const spotifyJson = {"options":{"java_package":"com.smile.spotify.model"},"neste
   }
 
   /* ================= B. 响应阶段 ================= */
-  var LOG_TAG = "spotify-sr";
-  var log = function () {
-    try { console.log.apply(console, [LOG_TAG].concat([].slice.call(arguments))); } catch (e) {}
-  };
 
   /* ---------- 字节工具 ---------- */
   /* latin1 字符串 → Uint8Array。
@@ -247,12 +249,32 @@ const spotifyJson = {"options":{"java_package":"com.smile.spotify.model"},"neste
     "mixing-tools": ["s", "EDIT"],
     "mobile": ["b", true],
     "player-license": ["s", "premium"],
+    /* --- 以下抄自 devchristian1337/loon-plugins spot-proto-ev3.js --- */
+    "product": ["s", "premium"],
+    "product-type": ["s", "premium"],
+    "player-license-v2": ["s", "premium"],
+    "shuffle-eligible": ["b", true],
+    "is-eligible-premium-unboxing": ["b", true],
+    "ab-ad-player-targeting": ["s", "0"],
+    "allow-advertising-id-transmission": ["b", false],
+    "restrict-advertising-id-transmission": ["b", true],
+    "enable-crossfade-product-state": ["s", "1"],
+    "enable-gapless-product-state": ["s", "1"],
     "com.spotify.madprops.use.ucs.product.state": ["b", true],
     "com.spotify.madprops.delivered.by.ucs": ["b", true]
     /* streaming-rules 不覆盖：空串会让客户端回退 Free 默认限制（禁 seek） */
   };
 
+  /* 服务端据此判断 Free 的字段：留着会被覆盖改写结果 */
+  var DROP_KEYS = [
+    "ad-use-adlogic", "ad-catalogues", "payment-state", "last-premium-activation-date",
+    "on-demand-trial", "at-signal", "feature-set-id-masked", "strider-key",
+    "is-eligible-for-trial", "is-eligible-for-upsell", "upsell-state",
+    "ad-session-persistence", "ad-formats-preroll-video", "is-premium-eligible"
+  ];
+
   function processMapObj(mapObj, endDateStr) {
+    for (var d = 0; d < DROP_KEYS.length; d++) delete mapObj[DROP_KEYS[d]];
     for (var k in ATTRS) {
       if (!Object.prototype.hasOwnProperty.call(ATTRS, k)) continue;
       var spec = ATTRS[k];
@@ -266,8 +288,8 @@ const spotifyJson = {"options":{"java_package":"com.smile.spotify.model"},"neste
 
   /* ---------- 主流程 ---------- */
   try {
-    var res = $response || {};
-    var req = $request || {};
+    var res = (typeof $response !== "undefined" && $response) || {};
+    var req = (typeof $request !== "undefined" && $request) || {};
     var resStatus = res.status || res.statusCode || 0;
     var url = req.url || "";
     var method = String(req.method || "POST").toUpperCase();
