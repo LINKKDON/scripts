@@ -1,6 +1,6 @@
 #!name=Spotify 解锁（SR 单文件版）
 #!desc=去广告 / 恢复歌手·专辑列表 / 去随机播放 + premium 属性改写 + 进度条解锁
-#!homepage=https://github.com/LINKKDON/js
+#!homepage=https://github.com/LINKKDON/scripts
 
 [Script]
 # 请求阶段：删条件头（避免 304 绕过改写）、platform=iphone 改 ipad（恢复完整列表）
