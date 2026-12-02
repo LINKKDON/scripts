@@ -28,7 +28,7 @@ Shadowrocket / Surge 用的脚本与模块集合。
 ### 使用方法
 
 ```
-https://cdn.jsdelivr.net/gh/LINKKDON/js@main/spotify.sgmodule
+https://cdn.jsdelivr.net/gh/LINKKDON/scripts@main/spotify.sgmodule
 ```
 
 导入 Shadowrocket 后必须确认：
@@ -47,7 +47,7 @@ https://cdn.jsdelivr.net/gh/LINKKDON/js@main/spotify.sgmodule
 jsDelivr 有 12 小时缓存，推完要 purge：
 
 ```
-https://purge.jsdelivr.net/gh/LINKKDON/js@main/js/spotify-sr.js
+https://purge.jsdelivr.net/gh/LINKKDON/scripts@main/js/spotify-sr.js
 ```
 
 ## 说明
