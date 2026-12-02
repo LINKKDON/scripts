@@ -100,14 +100,14 @@ const spotifyJson = {"options":{"java_package":"com.smile.spotify.model"},"neste
         newUrl = newUrl.replace(/platform=iphone/g, "platform=ipad");
       }
 
-      console.log("spotify-sr[req] " + (removed.length ? "drop:" + removed.join(",") : "no-cond-header") +
+      log("req " + (removed.length ? "drop:" + removed.join(",") : "no-cond-header") +
         (newUrl !== url ? " | url->ipad" : "") + " | " + url.slice(0, 110));
       bootNotify("请求阶段已执行", url);
       var payload = { url: newUrl };
       if (removed.length || Object.keys(headers).length) payload.headers = headers;
       done(payload);
     } catch (e) {
-      console.log("spotify-sr[req] ERROR " + (e && e.message));
+      log("req ERROR " + (e && e.message));
       notifyThrottle("reqerr", "Spotify 请求阶段异常", e && e.message);
       done({});
     }
@@ -249,9 +249,11 @@ const spotifyJson = {"options":{"java_package":"com.smile.spotify.model"},"neste
     "mixing-tools": ["s", "EDIT"],
     "mobile": ["b", true],
     "player-license": ["s", "premium"],
+    /* 账单状态：不是 Free 标记，删掉会让账户页以为「支付异常」 */
+    "payment-state": ["s", "OK"],
     /* --- 以下抄自 devchristian1337/loon-plugins spot-proto-ev3.js --- */
-    "product": ["s", "premium"],
-    "product-type": ["s", "premium"],
+    /* product / product-type 不设：ev3 与 app2smile 都不写这两个键，没有可靠词表，
+       写成 premium 可能让账户页套餐名空白 */
     "player-license-v2": ["s", "premium"],
     "shuffle-eligible": ["b", true],
     "is-eligible-premium-unboxing": ["b", true],
@@ -267,21 +269,34 @@ const spotifyJson = {"options":{"java_package":"com.smile.spotify.model"},"neste
 
   /* 服务端据此判断 Free 的字段：留着会被覆盖改写结果 */
   var DROP_KEYS = [
-    "ad-use-adlogic", "ad-catalogues", "payment-state", "last-premium-activation-date",
-    "on-demand-trial", "at-signal", "feature-set-id-masked", "strider-key",
+    "ad-use-adlogic", "ad-catalogues", "last-premium-activation-date",
+    "on-demand-trial", "on-demand-trial-in-progress", "at-signal", "feature-set-id-masked", "strider-key",
     "is-eligible-for-trial", "is-eligible-for-upsell", "upsell-state",
     "ad-session-persistence", "ad-formats-preroll-video", "is-premium-eligible"
   ];
 
   function processMapObj(mapObj, endDateStr) {
     for (var d = 0; d < DROP_KEYS.length; d++) delete mapObj[DROP_KEYS[d]];
+    /* ev3 里是 unset("is-premium-eligible-v"+i) 循环，服务端会拿 vN 系列判定 */
+    for (var n = 1; n <= 100; n++) delete mapObj["is-premium-eligible-v" + n];
     for (var k in ATTRS) {
       if (!Object.prototype.hasOwnProperty.call(ATTRS, k)) continue;
       var spec = ATTRS[k];
       mapObj[k] = spec[0] === "b" ? { boolValue: spec[1] } : { stringValue: spec[1] };
     }
-    mapObj["subscription-enddate"] = { stringValue: endDateStr };
-    mapObj["product-expiry"] = { stringValue: endDateStr };
+    /* 到期日：只在缺失或已过期时补。无条件覆盖会把真实 Premium 的更远日期改成一个
+       月后，账户页每刷新一次日期就变一次，服务端也可能据此判状态不一致 */
+    var nowMs = Date.now();
+    var curSub = mapObj["subscription-enddate"] && mapObj["subscription-enddate"].stringValue;
+    var curSubMs = curSub ? Date.parse(curSub) : NaN;
+    if (!curSub || isNaN(curSubMs) || curSubMs < nowMs) {
+      mapObj["subscription-enddate"] = { stringValue: endDateStr };
+    }
+    var curExp = mapObj["product-expiry"] && mapObj["product-expiry"].stringValue;
+    var curExpMs = curExp ? Date.parse(curExp) : NaN;
+    if (!curExp || isNaN(curExpMs) || curExpMs < nowMs) {
+      mapObj["product-expiry"] = { stringValue: endDateStr };
+    }
     /* name 只在缺失时补：避免覆盖用户真实昵称 */
     if (!mapObj["name"]) mapObj["name"] = { stringValue: "Spotify Premium" };
   }
