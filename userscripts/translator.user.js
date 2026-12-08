@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         翻译机（修复版）
 // @namespace    http://tampermonkey.net/
-// @version      1.2.0
+// @version      1.3.0
 // @description  将常用社交网站的内容翻译为中文，直接请求翻译服务，不经过中间服务器。基于 HolynnChen「翻译机」0.99 修复重构。
 // @author       HolynnChen（原作者）
 // @homepageURL  https://github.com/LINKKDON/scripts
@@ -57,19 +57,22 @@ const OFF_ENGINE = '关闭翻译';
 const DEFAULT_ENGINE = '必应翻译';
 const IS_TOP = (() => { try { return window.top === window; } catch (e) { return false; } })();
 
+// site: 可按网站单独设置; option_enable: 还可按单个翻译位置设置(优先级: 翻译位置 > 网站 > 全局)
 const BASE_OPTIONS = {
-    enable_pass_lang: { declare: '不翻译中文(简体)', default_value: true },
-    enable_pass_lang_cht: { declare: '不翻译中文(繁体)', default_value: true },
-    remove_url: { declare: '自动过滤url', default_value: true },
-    show_info: { declare: '显示翻译源', default_value: true, option_enable: true },
+    enable_pass_lang: { declare: '不翻译中文(简体)', default_value: true, site: true },
+    enable_pass_lang_cht: { declare: '不翻译中文(繁体)', default_value: true, site: true },
+    remove_url: { declare: '自动过滤url', default_value: true, site: true },
+    show_info: { declare: '显示翻译源', default_value: true, option_enable: true, site: true },
     fullscrenn_hidden: { declare: '全屏时不显示', default_value: true },
-    replace_translate: { declare: '替换式翻译', default_value: false, option_enable: true },
+    replace_translate: { declare: '替换式翻译', default_value: false, option_enable: true, site: true },
     compress_storage: { declare: '压缩缓存', default_value: false },
     auto_switch: { declare: '失败时自动切换引擎', default_value: true },
-    lazy_translate: { declare: '只翻译滚动到附近的内容', default_value: true },
+    lazy_translate: { declare: '只翻译滚动到附近的内容', default_value: true, site: true },
 };
+// 旧版本可能把开关存成字符串 'true'/'false'
+const normBool = v => (v === 'true' ? true : v === 'false' ? false : v);
 const CFG = {};
-for (const [key, def] of Object.entries(BASE_OPTIONS)) CFG[key] = GM_getValue(key, def.default_value);
+for (const [key, def] of Object.entries(BASE_OPTIONS)) CFG[key] = normBool(GM_getValue(key, def.default_value));
 
 const enc = encodeURIComponent;
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -207,11 +210,11 @@ function detectLang(text) {
     return 'other';
 }
 
-function shouldSkip(text) {
+function shouldSkip(text, rule = null) {
     const lang = detectLang(text);
     if (lang === 'none') return true;
-    if (lang === 'zh') return CFG.enable_pass_lang;
-    if (lang === 'zh-tw') return CFG.enable_pass_lang_cht;
+    if (lang === 'zh') return siteSetting('enable_pass_lang', rule);
+    if (lang === 'zh-tw') return siteSetting('enable_pass_lang_cht', rule);
     return false;
 }
 
@@ -595,7 +598,12 @@ const ENGINE_MIGRATION = {
     '有道翻译': '有道翻译mobile',
 };
 
-function resolveEngineName() {
+// rule: 当前网站规则; 网站单独指定了引擎(或关闭翻译)时优先使用
+function resolveEngineName(rule = null) {
+    if (rule) {
+        const site = GM_getValue(siteKey('translate_choice', rule), '');
+        if (site === OFF_ENGINE || ENGINES[site]) return site;
+    }
     let choice = GM_getValue('translate_choice', DEFAULT_ENGINE);
     if (choice !== OFF_ENGINE && !ENGINES[choice]) {
         const next = ENGINE_MIGRATION[choice] || DEFAULT_ENGINE;
@@ -868,8 +876,44 @@ function unclamp(el) {
     } catch (e) { /* 忽略 */ }
 }
 
+// 同一网站的多条规则共用一份「本站设置」(如 YouTube 视频页/短视频/社区/直播聊天)
+const SITE_OF = {
+    '推特通用': 'X / Twitter', 'x通用': 'X / Twitter',
+    'youtube 直播聊天': 'YouTube', 'youtube 短视频': 'YouTube', 'youtube pc通用': 'YouTube', 'youtube mobile通用': 'YouTube', 'youtube 社区': 'YouTube',
+    'reddit旧版': 'Reddit', 'reddit通用': 'Reddit',
+    'telegram聊天新': 'Telegram', 'telegram聊天': 'Telegram',
+    'steam商店评测': 'Steam', 'steam社区': 'Steam',
+    'nexusmods论坛': 'Nexus Mods', 'nexusmods': 'Nexus Mods',
+};
+function siteOf(rule) { return rule ? SITE_OF[rule.name] || rule.name : ''; }
+function siteKey(key, rule) { return `site_setting:${key}:${siteOf(rule)}`; }
+
+// 设置的三级覆盖: 翻译位置 > 网站 > 全局; 未单独设置时取上一级
+function siteSetting(key, rule) {
+    if (rule) {
+        const v = GM_getValue(siteKey(key, rule), null);
+        if (v !== null && v !== undefined) return normBool(v);
+    }
+    return CFG[key];
+}
+
 function optionSetting(key, rule, option) {
-    return GM_getValue(`option_setting:${key}:${rule.name}-${option.name}`, CFG[key]);
+    const v = GM_getValue(`option_setting:${key}:${rule.name}-${option.name}`, null);
+    return v === null || v === undefined ? siteSetting(key, rule) : normBool(v);
+}
+
+// 译文前的引擎小标签: 必应翻译 → 必应, 有道翻译mobile → 有道, DeepL API(需Key) → DeepL; 多引擎分段时逐个缩写
+const shortOne = name => String(name || '').replace(/（.*?）|\(.*?\)/g, '').replace(/mobile$|\s*API$/i, '').replace(/翻译$/, '').trim() || name;
+const shortEngine = name => String(name || '').split(' + ').map(shortOne).join(' + ');
+
+function engineBadge(name) {
+    const b = document.createElement('span');
+    b.className = NODE_CLASS;
+    b.dataset[MARK] = 'processed';
+    b.textContent = shortEngine(name);
+    b.title = name;
+    b.style.cssText = 'display:inline-block;font-size:0.72em;line-height:1.35;padding:0 0.35em;margin-right:0.45em;border:1px solid currentColor;border-radius:0.3em;opacity:0.5;vertical-align:0.08em;user-select:none;white-space:nowrap';
+    return b;
 }
 
 let bulkRetry = false; // 「重试失败项」批量重试时只重置一次失败记录
@@ -884,18 +928,24 @@ function retryElement(element, spanNode) {
 function baseTextSetter({ element, translatorName, text, rawText, rule, option, error }) {
     const replace = !error && !option.noReplace && optionSetting('replace_translate', rule, option); // 链接类标题不做替换, 否则链接失效
     const showInfo = optionSetting('show_info', rule, option);
-    const compact = !!option.compact; // 聊天/标题/字幕: 译文紧跟原文, 不留大段空行
-    const header = !showInfo ? '' : compact ? `[${translatorName}] ` : `-----------${translatorName}-----------\n\n`;
-    const gap = compact ? '\n' : '\n\n';
+    const compact = !!option.compact; // 聊天/标题/字幕: 译文紧跟原文
     const spanNode = document.createElement('span');
     spanNode.className = NODE_CLASS;
     spanNode.dataset[MARK] = 'processed';
-    spanNode.style.whiteSpace = 'pre-wrap';
+    // 非替换: 译文另起一行; 普通内容左侧加细线与原文区分, compact 只换行; 替换模式保持行内
+    spanNode.style.cssText = replace ? 'white-space:pre-wrap'
+        : compact ? 'display:block;white-space:pre-wrap;margin-top:0.15em'
+        : 'display:block;white-space:pre-wrap;margin-top:0.4em;padding-left:0.6em;border-left:2px solid rgba(128,128,128,0.4)';
+    const fill = body => {
+        spanNode.replaceChildren();
+        if (showInfo) spanNode.append(engineBadge(translatorName));
+        spanNode.append(body);
+    };
     const stop = ev => { ev.preventDefault(); ev.stopPropagation(); };
 
     if (error) {
         const brief = error.length > 40 ? error.slice(0, 40) + '…' : error; // 完整原因放在悬停提示里
-        spanNode.textContent = `${gap}${header}翻译出错：${brief}（点击重试）`;
+        fill(`翻译出错：${brief}（点击重试）`);
         spanNode.title = error;
         spanNode.dataset.translateError = '1'; // 面板「重试失败项」据此批量重试
         spanNode.style.cursor = 'pointer';
@@ -905,7 +955,7 @@ function baseTextSetter({ element, translatorName, text, rawText, rule, option, 
     } else if (replace) {
         // 替换模式: 保留原节点(链接/@/表情不丢失), 点击译文切换原文
         const originals = Array.from(element.childNodes);
-        spanNode.textContent = header + (text || '翻译异常');
+        fill(text || '翻译异常');
         spanNode.title = rawText + '\n\n（点击切换原文）';
         spanNode.style.cursor = 'pointer';
         const back = document.createElement('span');
@@ -918,17 +968,17 @@ function baseTextSetter({ element, translatorName, text, rawText, rule, option, 
         back.addEventListener('click', ev => { stop(ev); element.replaceChildren(spanNode); });
         element.replaceChildren(spanNode);
     } else {
-        spanNode.textContent = `${gap}${header}${text || '翻译异常'}`;
+        fill(text || '翻译异常');
         element.appendChild(spanNode);
     }
     unclamp(element);
     return spanNode;
 }
 
-// 推特/X 类: 移除行数限制并让译文块状显示
+// 推特/X 类: 移除行数限制(译文本身已是块状显示)
 function clampFreeSetter(options) {
     unclamp(options.element);
-    baseTextSetter(options).style.display = 'flex';
+    baseTextSetter(options);
 }
 
 // YouTube 类: 展开被折叠的评论/简介
@@ -1013,6 +1063,21 @@ const steamCardText = e => Array.from(e.childNodes)
 
 // 标题类元素: 只取第一个链接的文字(不含站点名等附加信息)
 const firstLinkText = sel => e => { const a = e.querySelector(sel); return a ? a.textContent : ''; };
+
+// Steam「关于此游戏」整块翻译: 去掉开头的「About This Game」小标题; 译文放在小标题下方(描述常被折叠, 放末尾看不到)
+const steamAboutText = e => {
+    const t = (e.innerText || e.textContent || '').trim();
+    const head = e.firstElementChild && e.firstElementChild.tagName === 'H2' ? (e.firstElementChild.innerText || '').trim() : '';
+    return head && t.startsWith(head) ? t.slice(head.length).trim() : t;
+};
+function steamAboutSetter(options) {
+    const span = baseTextSetter(options);
+    const el = options.element;
+    if (!span || span.parentNode !== el) return;
+    const head = el.firstElementChild && el.firstElementChild.tagName === 'H2' ? el.firstElementChild : null;
+    if (head) head.after(span); else el.prepend(span);
+    span.style.margin = '0 0 1em';
+}
 
 const rules = [
     {
@@ -1143,7 +1208,7 @@ const rules = [
                 textSetter: options => {
                     const host = options.element.parentNode && options.element.parentNode.parentNode;
                     unclamp(host);
-                    baseTextSetter(options).style.display = 'flex';
+                    baseTextSetter(options);
                 },
             },
             { name: '帖子内容', selector: baseSelector('div.q-text>span>span.q-box:has(p.q-text),div.q-box>div.q-box>div.q-text>span.q-box:has(p.q-text)'), textGetter: baseTextGetter, textSetter: baseTextSetter },
@@ -1211,7 +1276,8 @@ const rules = [
         options: [
             { name: '简介', selector: baseSelector('.game_description_snippet'), textGetter: baseTextGetter, textSetter: baseTextSetter },
             // 新式 BBCode 描述按段落/列表项/小标题翻译; 老游戏的纯文本描述整块翻译; 另含抢先体验说明
-            { name: '关于此游戏', selector: baseSelector('#game_area_description :is(p.bb_paragraph, li, h2.bb_tag),#game_area_description:not(:has(.bb_paragraph)),#devnotes_expander', outermost), textGetter: baseTextGetter, textSetter: baseTextSetter },
+            // 整块翻译(长文本自动分段请求), 不逐段插入
+            { name: '关于此游戏', selector: baseSelector('#game_area_description,#devnotes_expander', outermost), textGetter: steamAboutText, textSetter: steamAboutSetter, noReplace: true },
             // 活动卡片整体是链接: 只取标题与摘要(div), 日期(span)和 NEWS 标签不翻译
             { name: '近期活动与公告', selector: textBlockSelector('[data-featuretarget="events-row"] a.OtherEvents_EventCtn', { minLen: 6, tags: 'div', allowLinks: true, visibleOnly: true }), textGetter: baseTextGetter, textSetter: baseTextSetter, compact: true, noReplace: true },
             // 新版评测卡片整体是 [role=button]: 只取卡片内文字, 卡片外的「显示 N 篇符合筛选条件的评测」和筛选说明不取
@@ -1314,7 +1380,7 @@ const Scanner = {
         this.rule = GetActiveRule();
         console.log(this.rule ? `[翻译机] 使用【${this.rule.name}】规则，引擎：${Translator.engineName}` : '[翻译机] 当前无匹配规则');
         this.observer = new MutationObserver(mutations => {
-            if (!this.rule) return; // 无匹配规则的页面/iframe(如广告)不做逐条过滤
+            if (!this.rule || !Translator.engine) return; // 无匹配规则或本站关闭翻译: 不做逐条过滤(重新开启时会补扫)
             if (mutations.some(m => !isIgnorableMutation(m))) this.schedule();
         });
         // 不监听 characterData: 文本节点原地改写(字幕、计时器)频率高, 而待翻译内容总是以新增节点出现
@@ -1333,6 +1399,7 @@ const Scanner = {
         if (next !== this.rule) {
             console.log(next ? `[翻译机] ${reason}改为使用【${next.name}】规则` : `[翻译机] ${reason}当前无匹配规则`);
             this.rule = next;
+            syncEngine(); // 不同网站可能单独指定了引擎
         }
         this.schedule();
     },
@@ -1355,13 +1422,13 @@ const Scanner = {
         let rawText = '';
         try { rawText = String(option.textGetter(el) || ''); } catch (err) { return; }
         if (!rawText.trim()) return; // 内容尚未加载: 不标记, 等下次 DOM 变更再处理
-        const text = (CFG.remove_url ? urlFilter(rawText) : rawText).trim();
+        const text = (siteSetting('remove_url', rule) ? urlFilter(rawText) : rawText).trim();
         claimed.add(el);
         el.dataset[MARK] = 'processed';
-        if (!text || shouldSkip(text)) return; // 去掉链接后为空(纯链接帖)也标记, 避免反复读取
+        if (!text || shouldSkip(text, rule)) return; // 去掉链接后为空(纯链接帖)也标记, 避免反复读取
         const job = () => this.translateElement(el, rule, option, text, rawText);
         // 默认等元素滚动到可视区附近再请求翻译; 字幕等即时内容不等待
-        if (option.eager || !CFG.lazy_translate) job();
+        if (option.eager || !siteSetting('lazy_translate', rule)) job();
         else Lazy.observe(el, job);
     },
     translateElement(el, rule, option, text, rawText) {
@@ -1446,103 +1513,250 @@ function h(tag, props = {}, ...children) {
     return el;
 }
 
+// 面板样式: 放在 closed Shadow DOM 里, 不受页面样式影响; 跟随系统深色模式
+const PANEL_CSS = `
+.mask{display:none;position:fixed;inset:0;z-index:99999;background:rgba(0,0,0,.35);justify-content:center;align-items:center;visibility:visible;
+ font:14px/1.5 system-ui,-apple-system,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;text-align:left;letter-spacing:normal;text-transform:none;
+ white-space:normal;word-spacing:normal;text-shadow:none;direction:ltr;font-style:normal;text-indent:0}
+.card{--bg:#fff;--fg:#1f2328;--muted:#656d76;--line:#e5e7eb;--soft:#f4f5f7;--accent:#2563eb;--warn:#c2410c;--bad:#dc2626;--ok:#16a34a;color-scheme:light;
+ width:min(400px,94vw);max-height:86vh;display:flex;flex-direction:column;background:var(--bg);color:var(--fg);border-radius:14px;box-shadow:0 12px 40px rgba(0,0,0,.28);overflow:hidden}
+@media (prefers-color-scheme:dark){.card{--bg:#1f2329;--fg:#e6e6e6;--muted:#9aa4af;--line:#353b43;--soft:#2a2f36;--accent:#5b9bff;--warn:#fb923c;color-scheme:dark}}
+.head{display:flex;align-items:center;gap:8px;padding:14px 16px 10px}
+.title{font-size:16px;font-weight:600}
+.ver{font-size:12px;color:var(--muted)}
+.toast{margin-left:auto;font-size:12px;color:var(--ok);opacity:0;transition:opacity .2s}
+.toast.on{opacity:1}
+.x{border:0;background:transparent;color:var(--muted);font-size:20px;line-height:1;cursor:pointer;padding:0 2px}
+.x:hover{color:var(--fg)}
+.status{display:flex;align-items:center;gap:8px;margin:0 16px 10px;padding:7px 10px;border-radius:8px;background:var(--soft);font-size:12px;color:var(--muted)}
+.dot{width:8px;height:8px;border-radius:50%;background:var(--ok);flex:none}
+.status[data-state=down]{color:var(--bad)}.status[data-state=down] .dot{background:var(--bad)}
+.status[data-state=auto] .dot{background:var(--warn)}
+.status[data-state=off] .dot{background:var(--muted)}
+.tabs{display:flex;margin:0 16px;border-bottom:1px solid var(--line)}
+.tab{flex:1;border:0;border-bottom:2px solid transparent;margin-bottom:-1px;background:transparent;color:var(--muted);padding:8px 0;cursor:pointer;font:inherit}
+.tab:hover{color:var(--fg)}
+.tab.on{color:var(--accent);border-bottom-color:var(--accent);font-weight:600}
+.body{overflow:auto;padding:12px 16px 4px;flex:1}
+.page{display:none}.page.on{display:block}
+.sec{margin:0 0 14px}
+.sec-t{font-size:12px;font-weight:600;color:var(--muted);margin:0 0 4px}
+.row{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:7px 0;border-bottom:1px solid var(--line)}
+.row:last-child{border-bottom:0}
+.lbl{flex:1;min-width:0}
+.sub{font-size:12px;color:var(--muted)}
+select{font:inherit;font-size:13px;color:var(--fg);background:var(--soft);border:1px solid var(--line);border-radius:8px;padding:4px 8px;max-width:200px;cursor:pointer}
+.sw{appearance:none;-webkit-appearance:none;width:34px;height:20px;border-radius:10px;background:var(--line);position:relative;cursor:pointer;flex:none;margin:0;transition:background .15s}
+.sw::after{content:"";position:absolute;top:2px;left:2px;width:16px;height:16px;border-radius:50%;background:#fff;box-shadow:0 1px 2px rgba(0,0,0,.3);transition:left .15s}
+.sw:checked{background:var(--accent)}.sw:checked::after{left:16px}
+.seg{display:inline-flex;flex:none;border:1px solid var(--line);border-radius:8px;overflow:hidden}
+.seg button{border:0;background:transparent;color:var(--muted);font:inherit;font-size:12px;padding:3px 9px;cursor:pointer;white-space:nowrap}
+.seg button+button{border-left:1px solid var(--line)}
+.seg button.on{background:var(--accent);color:#fff}
+.opt{border:1px solid var(--line);border-radius:10px;padding:0 10px;margin:0 0 8px}
+.opt summary{cursor:pointer;font-size:12px;color:var(--muted);padding:0 0 6px}
+.opt details .row{padding:5px 0}
+.hint{font-size:12px;color:var(--warn);padding:2px 0 6px}
+.empty{color:var(--muted);font-size:13px;padding:18px 0;text-align:center}
+.foot{display:flex;gap:8px;padding:10px 16px 14px;border-top:1px solid var(--line)}
+.btn{flex:1;font:inherit;font-size:13px;padding:6px 0;border-radius:8px;border:1px solid var(--line);background:var(--soft);color:var(--fg);cursor:pointer}
+.btn:hover{border-color:var(--accent);color:var(--accent)}
+.ball{z-index:9999;height:34px;width:34px;background:#fff;position:fixed;border:1px solid rgba(0,0,0,.2);border-radius:50%;color:#1f2328;display:flex;align-items:center;justify-content:center;
+ cursor:pointer;font:15px system-ui,sans-serif;user-select:none;touch-action:none;visibility:visible;box-shadow:0 2px 6px rgba(0,0,0,.15);
+ white-space:nowrap;letter-spacing:normal;text-shadow:none;text-transform:none;direction:ltr;font-style:normal;text-indent:0}
+`;
+
+// 优先用可构造样式表(不受页面 CSP 的 style-src 限制), 不支持时退回 style 元素
+function adoptCss(root, css) {
+    try {
+        if ('adoptedStyleSheets' in root && typeof CSSStyleSheet === 'function' && CSSStyleSheet.prototype.replaceSync) {
+            const sheet = new CSSStyleSheet();
+            sheet.replaceSync(css);
+            // Firefox 沙箱里直接赋数组可能抛错, 先尝试 push
+            try { root.adoptedStyleSheets.push(sheet); } catch (e) { root.adoptedStyleSheets = [sheet]; }
+            return;
+        }
+    } catch (e) { /* 退回 style 元素 */ }
+    const style = document.createElement('style');
+    style.textContent = css;
+    root.append(style);
+}
+
 function initPanel() {
     const host = h('div', { style: 'position:absolute;visibility:hidden;' });
     document.body.appendChild(host);
     const shadow = host.attachShadow({ mode: 'closed' });
+    adoptCss(shadow, PANEL_CSS);
 
-    const title = h('p', { style: 'margin:5px 0;font-size:20px;', textContent: '控制面板' });
-    // 设置立即生效(已翻译的内容保持不变, 新内容按新设置处理)
+    const version = (typeof GM_info !== 'undefined' && GM_info && GM_info.script && GM_info.script.version) || '';
+    const toast = h('span', { className: 'toast' });
     let flash = null;
-    const applied = () => {
-        Settings.scheduleApply();
-        title.textContent = '控制面板（已应用）';
+    const say = text => {
+        toast.textContent = text;
+        toast.classList.add('on');
         clearTimeout(flash);
-        flash = setTimeout(() => { title.textContent = '控制面板'; }, 1500);
+        flash = setTimeout(() => toast.classList.remove('on'), 1500);
     };
-    const row = 'display:flex;align-items:center;gap:4px;margin:5px 0';
+    // 设置立即生效(已翻译的内容保持不变, 新内容按新设置处理)
+    let painters = []; // 三态按钮的「默认·开/关」依赖上一级设置: 设置应用完成后(Settings.apply 末尾)统一重绘
+    const applied = () => { Settings.scheduleApply(); say('已应用'); };
 
-    const choice = GM_getValue('translate_choice', DEFAULT_ENGINE);
-    const select = h('select', {
-        style: 'height:35px;min-width:140px;background-color:#fff;border-radius:17.5px;text-align-last:center;color:#000;margin:5px 0',
-        onchange: () => { GM_setValue('translate_choice', select.value); applied(); updateKeyHint(); },
-    }, [...Object.keys(ENGINES), OFF_ENGINE].map(n => h('option', { value: n, textContent: n })));
-    select.value = ENGINES[choice] || choice === OFF_ENGINE ? choice : DEFAULT_ENGINE;
-
-    const keyHint = h('div', { style: 'font-size:12px;color:#c60;margin:2px 0' });
-    const updateKeyHint = () => {
-        keyHint.textContent = /需Key/.test(select.value) ? '该引擎需要 API Key，请点击下方「设置 API Key」' : '';
+    const has = v => v !== null && v !== undefined;
+    const sw = (checked, onchange) => h('input', { type: 'checkbox', className: 'sw', checked: !!checked, onchange: e => onchange(e.target.checked) });
+    const row = (label, control, sub) => h('div', { className: 'row' },
+        h('div', { className: 'lbl' }, label, sub ? h('div', { className: 'sub', textContent: sub }) : null), control);
+    const sec = (title, ...children) => h('div', { className: 'sec' }, title ? h('div', { className: 'sec-t', textContent: title }) : null, ...children);
+    // 三态: 默认(沿用上一级, 显示其当前值) / 开 / 关
+    const tri = (gmKey, inherited, inheritName) => {
+        const states = ['', 'true', 'false'];
+        const buttons = states.map(s => h('button', {
+            type: 'button',
+            textContent: s === 'true' ? '开' : s === 'false' ? '关' : '',
+            onclick: () => {
+                if (s === '') GM_deleteValue(gmKey); else GM_setValue(gmKey, s === 'true');
+                paint();
+                applied();
+            },
+        }));
+        const paint = () => {
+            const v = GM_getValue(gmKey, null);
+            const cur = has(v) ? String(normBool(v) === true) : '';
+            buttons[0].textContent = `${inheritName}·${inherited() ? '开' : '关'}`;
+            buttons[0].title = `沿用${inheritName}设置`;
+            buttons.forEach((b, i) => b.classList.toggle('on', states[i] === cur));
+        };
+        painters.push(paint);
+        paint();
+        return h('div', { className: 'seg' }, buttons);
     };
-    updateKeyHint();
-    const status = h('div', { style: 'font-size:12px;color:#555;margin:2px 0;text-align:center;max-width:320px' });
+    const engineSelect = (value, onchange, inheritText) => {
+        const opts = inheritText ? [h('option', { value: '', textContent: inheritText })] : [];
+        for (const n of [...Object.keys(ENGINES), OFF_ENGINE]) opts.push(h('option', { value: n, textContent: n }));
+        const s = h('select', { onchange: () => onchange(s.value) }, opts);
+        s.value = value;
+        if (s.value !== value) s.value = inheritText ? '' : DEFAULT_ENGINE;
+        return s;
+    };
+    const keyHint = name => (/需Key/.test(name) ? '该引擎需要 API Key，请点击下方「API Key」填写' : '');
 
-    const ruleDetails = h('details', { style: 'margin:5px 0' }, h('summary', { textContent: '启用规则' }),
-        rules.map(r => h('label', { style: row },
-            h('input', { type: 'checkbox', checked: GM_getValue('enable_rule:' + r.name, true), onchange: e => { GM_setValue('enable_rule:' + r.name, e.target.checked); applied(); } }),
-            r.name)));
+    const pages = { site: h('div', { className: 'page' }), global: h('div', { className: 'page' }), rules: h('div', { className: 'page' }) };
 
-    const currentDetails = h('details', { style: 'display:none;margin:5px 0' });
-    const renderCurrentRule = () => {
-        currentDetails.replaceChildren();
+    // 当前网站: 本站引擎、本站设置(默认沿用全局), 以及每个翻译位置的开关和显示方式
+    const renderSite = () => {
+        const page = pages.site;
+        page.replaceChildren();
         const rule = Scanner.rule || GetActiveRule();
-        if (!rule) { currentDetails.style.display = 'none'; return; }
-        currentDetails.style.display = 'block';
-        currentDetails.append(h('summary', { textContent: `当前启用-${rule.name}` }));
-        for (const option of rule.options) {
-            const enableKey = `enable_option:${rule.name}-${option.name}`;
-            const fieldset = h('fieldset', {}, h('legend', { textContent: option.name }),
-                h('label', { style: row }, '启用翻译',
-                    h('input', { type: 'checkbox', checked: GM_getValue(enableKey, true), onchange: e => { GM_setValue(enableKey, e.target.checked); applied(); } })));
-            for (const [key, def] of Object.entries(BASE_OPTIONS)) {
-                if (!def.option_enable) continue;
-                const name = `${key}:${rule.name}-${option.name}`;
-                const current = String(GM_getValue('option_setting:' + name, ''));
-                fieldset.append(h('div', { textContent: def.declare }), h('div', {},
-                    [['', '默认'], ['true', '启用'], ['false', '禁用']].map(([value, label]) => h('label', { style: 'margin-right:6px' },
-                        h('input', {
-                            type: 'radio', name, value, checked: current === value,
-                            onchange: () => {
-                                if (value === '') GM_deleteValue('option_setting:' + name);
-                                else GM_setValue('option_setting:' + name, value === 'true');
-                                applied();
-                            },
-                        }), label))));
-            }
-            currentDetails.append(fieldset);
+        if (!rule) { page.append(h('div', { className: 'empty', textContent: '当前页面没有匹配的网站规则' })); return; }
+        const engineKey = siteKey('translate_choice', rule);
+        const hint = h('div', { className: 'hint' });
+        const updateHint = () => { hint.textContent = keyHint(resolveEngineName(rule)); hint.style.display = hint.textContent ? '' : 'none'; };
+        const globalEngine = GM_getValue('translate_choice', DEFAULT_ENGINE);
+        const sel = engineSelect(GM_getValue(engineKey, ''), v => {
+            if (v) GM_setValue(engineKey, v); else GM_deleteValue(engineKey);
+            updateHint();
+            applied();
+        }, `跟随全局（${globalEngine}）`);
+        updateHint();
+        page.append(sec(`本站设置 · ${siteOf(rule)}`,
+            row('翻译引擎', sel), hint,
+            ...Object.entries(BASE_OPTIONS).filter(([, d]) => d.site)
+                .map(([key, def]) => row(def.declare, tri(siteKey(key, rule), () => CFG[key], '全局')))));
+        // 列出本站所有规则的翻译位置(当前页面的规则排在最前), 例如 YouTube 视频页里也能设置直播聊天
+        const adv = Object.entries(BASE_OPTIONS).filter(([, d]) => d.option_enable);
+        const group = rules.filter(r => siteOf(r) === siteOf(rule)).sort((a, b) => (b === rule) - (a === rule));
+        for (const r of group) {
+            const title = group.length > 1 ? `翻译位置 · ${r.name}${r === rule ? '（当前页面）' : ''}` : '翻译位置';
+            page.append(sec(title, ...r.options.map(option => {
+                const enableKey = `enable_option:${r.name}-${option.name}`;
+                return h('div', { className: 'opt' },
+                    row(option.name, sw(GM_getValue(enableKey, true), v => { GM_setValue(enableKey, v); applied(); })),
+                    h('details', {}, h('summary', { textContent: '显示方式' }),
+                        adv.map(([key, def]) => row(def.declare, tri(`option_setting:${key}:${r.name}-${option.name}`, () => siteSetting(key, r), '本站')))));
+            })));
         }
     };
 
-    const baseChecks = Object.entries(BASE_OPTIONS).map(([key, def]) => h('label', { style: row },
-        h('input', { type: 'checkbox', checked: CFG[key], onchange: e => { GM_setValue(key, e.target.checked); applied(); } }),
-        def.declare));
+    // 全局设置: 默认引擎和所有通用开关
+    const renderGlobal = () => {
+        const page = pages.global;
+        page.replaceChildren();
+        const hint = h('div', { className: 'hint' });
+        const updateHint = () => { hint.textContent = keyHint(GM_getValue('translate_choice', DEFAULT_ENGINE)); hint.style.display = hint.textContent ? '' : 'none'; };
+        const sel = engineSelect(GM_getValue('translate_choice', DEFAULT_ENGINE), v => { GM_setValue('translate_choice', v); updateHint(); applied(); });
+        updateHint();
+        page.append(
+            sec('翻译引擎', row('默认引擎', sel, '各网站可在「当前网站」里单独指定'), hint),
+            sec('通用', ...Object.entries(BASE_OPTIONS).map(([key, def]) => row(def.declare, sw(CFG[key], v => { GM_setValue(key, v); applied(); })))));
+    };
 
-    const btn = 'margin:0 4px;padding:4px 10px;border-radius:12px;border:1px solid #ccc;background:#f6f6f6;color:#000;cursor:pointer';
-    const buttons = h('div', { style: 'margin:8px 0' },
-        h('button', { style: btn, textContent: '设置 API Key', onclick: promptApiKeys }),
+    // 网站规则: 整站开关
+    const renderRules = () => {
+        const page = pages.rules;
+        page.replaceChildren();
+        const active = Scanner.rule || GetActiveRule();
+        page.append(sec('启用的网站规则', ...rules.map(r => row(r.name,
+            sw(GM_getValue('enable_rule:' + r.name, true), v => { GM_setValue('enable_rule:' + r.name, v); applied(); }),
+            r === active ? '当前页面' : ''))));
+    };
+
+    const renderers = { site: renderSite, global: renderGlobal, rules: renderRules };
+    const tabDefs = [['site', '当前网站'], ['global', '全局设置'], ['rules', '网站规则']];
+    let currentTab = null;
+    const show = id => {
+        currentTab = id;
+        painters = [];
+        renderers[id](); // 每次切换都按最新设置重绘(其他标签页可能改过)
+        tabDefs.forEach(([k], i) => { tabs[i].classList.toggle('on', k === id); pages[k].classList.toggle('on', k === id); });
+    };
+    const tabs = tabDefs.map(([id, text]) => h('button', { type: 'button', className: 'tab', textContent: text, onclick: () => show(id) }));
+
+    const statusText = h('span');
+    const status = h('div', { className: 'status' }, h('span', { className: 'dot' }), statusText);
+
+    const foot = h('div', { className: 'foot' },
+        h('button', { type: 'button', className: 'btn', textContent: 'API Key', title: '设置 DeepL / Azure / Google Cloud 的 API Key', onclick: promptApiKeys }),
         h('button', {
-            style: btn, textContent: '重试失败项', title: '解除暂停，从选择的引擎重新开始，并重新翻译页面上报错的内容',
+            type: 'button', className: 'btn', textContent: '重试失败项', title: '解除暂停，从选择的引擎重新开始，并重新翻译页面上报错的内容',
             onclick: () => {
                 Translator.resetFailures();
                 bulkRetry = true;
                 try { document.querySelectorAll('[data-translate-error]').forEach(s => s.click()); } finally { bulkRetry = false; }
                 Scanner.schedule();
+                say('已重试');
             },
         }),
-        h('button', { style: btn, textContent: '清空缓存', onclick: () => { Cache.clear(); title.textContent = '控制面板（缓存已清空）'; } }));
+        h('button', { type: 'button', className: 'btn', textContent: '清空缓存', onclick: () => { Cache.clear(); say('缓存已清空'); } }));
 
-    const panel = h('div', { style: 'min-height:10vh;min-width:10vw;max-height:85vh;overflow:auto;display:flex;flex-direction:column;align-items:center;padding:10px;color:#000;font-size:14px' },
-        title, select, keyHint, status, ruleDetails, currentDetails, baseChecks, buttons);
-    const dialog = h('div', { style: 'padding:0;border-radius:10px;background-color:#fff;box-shadow:0 0 5px 4px rgba(0,0,0,0.3);' }, panel);
-    const mask = h('div', {
-        style: 'display:none;position:fixed;height:100vh;width:100vw;z-index:99999;top:0;left:0;overflow:hidden;background-color:rgba(0,0,0,0.4);justify-content:center;align-items:center;visibility:visible;',
-        onclick: e => { if (e.target === mask) mask.style.display = 'none'; },
-    }, dialog);
-    const open = () => { renderCurrentRule(); Panel.sync(); mask.style.display = 'flex'; };
+    const close = () => { mask.style.display = 'none'; };
+    const card = h('div', { className: 'card' },
+        h('div', { className: 'head' },
+            h('span', { className: 'title', textContent: '翻译机' }),
+            version ? h('span', { className: 'ver', textContent: 'v' + version }) : null,
+            toast,
+            h('button', { type: 'button', className: 'x', textContent: '×', title: '关闭', onclick: close })),
+        status,
+        h('div', { className: 'tabs' }, tabs),
+        h('div', { className: 'body' }, pages.site, pages.global, pages.rules),
+        foot);
+    const mask = h('div', { className: 'mask', onclick: e => { if (e.target === mask) close(); } }, card);
+    const open = () => {
+        show(currentTab || ((Scanner.rule || GetActiveRule()) ? 'site' : 'global'));
+        Panel.sync();
+        mask.style.display = 'flex';
+    };
+    // 面板打开时 Esc 只关闭面板, 不传给页面(避免 YouTube 退出全屏等)
+    window.addEventListener('keydown', e => {
+        if (e.key !== 'Escape' || mask.style.display !== 'flex') return;
+        e.stopImmediatePropagation();
+        e.preventDefault();
+        close();
+    }, true);
 
     const ball = h('div', {
+        className: 'ball',
         title: '翻译机控制面板（可拖动）',
         textContent: '译',
-        style: `z-index:9999;height:35px;width:35px;background-color:#fff;position:fixed;border:1px solid rgba(0,0,0,0.2);border-radius:17.5px;right:${GM_getValue('position_right', '9px')};top:${GM_getValue('position_top', '9px')};color:#000;display:flex;align-items:center;justify-content:center;cursor:pointer;font-size:15px;user-select:none;touch-action:none;visibility:visible;`,
+        style: `right:${GM_getValue('position_right', '9px')};top:${GM_getValue('position_top', '9px')};`,
     });
     // Pointer Events 统一处理鼠标与触摸拖动
     let drag = null;
@@ -1574,7 +1788,7 @@ function initPanel() {
     ball.addEventListener('pointercancel', () => { drag = null; });
 
     shadow.append(mask, ball);
-    Object.assign(Panel, { ball, mask, status });
+    Object.assign(Panel, { ball, mask, status, statusText, repaint: () => painters.forEach(p => p()) });
     document.addEventListener('fullscreenchange', () => Panel.sync());
     Panel.sync();
 }
@@ -1584,6 +1798,7 @@ const Panel = {
     ball: null,
     mask: null,
     status: null,
+    statusText: null,
     // withPosition: 只在设置变更时同步位置, 避免拖动途中被状态刷新拉回原位
     sync(withPosition = false) {
         if (!IS_TOP || !this.ball) return;
@@ -1597,16 +1812,18 @@ const Panel = {
         const T = Translator;
         const down = T.isDown();
         const auto = !!(T.preferred && T.engineName && T.engineName !== T.preferred);
-        const msg = !T.preferred ? '翻译已关闭'
+        const rule = Scanner.rule || GetActiveRule();
+        const siteEngine = rule ? GM_getValue(siteKey('translate_choice', rule), '') : '';
+        const msg = !T.preferred ? (siteEngine === OFF_ENGINE ? '本站已关闭翻译' : '翻译已关闭')
             : down ? (T.downErr && T.downErr.message) || '翻译暂停中'
             : auto ? `当前引擎：${T.engineName}（「${T.preferred}」不可用，已自动切换）`
-            : `当前引擎：${T.engineName}`;
+            : `当前引擎：${T.engineName}${siteEngine ? '（本站单独设置）' : ''}`;
         this.ball.style.borderColor = down ? '#e33' : auto ? '#e90' : 'rgba(0,0,0,0.2)';
         this.ball.style.borderWidth = down || auto ? '2px' : '1px';
         this.ball.title = '翻译机控制面板（可拖动）\n' + msg;
         if (this.status) {
-            this.status.textContent = msg;
-            this.status.style.color = down ? '#c00' : '#555';
+            this.status.dataset.state = !T.preferred ? 'off' : down ? 'down' : auto ? 'auto' : 'ok';
+            this.statusText.textContent = msg;
         }
     },
 };
@@ -1616,7 +1833,10 @@ const Settings = {
     timer: null,
     init() {
         if (typeof GM_addValueChangeListener !== 'function') return; // 不支持监听时, 面板和菜单仍会直接调用 scheduleApply
-        const keys = [...Object.keys(BASE_OPTIONS), 'translate_choice', 'show_translate_ball', 'position_top', 'position_right', ...rules.map(r => 'enable_rule:' + r.name)];
+        // 网站级键全部监听: 其他标签页改了网站设置时, 本页面板的三态按钮也能同步刷新
+        const siteKeys = ['translate_choice', ...Object.keys(BASE_OPTIONS).filter(k => BASE_OPTIONS[k].site)];
+        const keys = [...Object.keys(BASE_OPTIONS), 'translate_choice', 'show_translate_ball', 'position_top', 'position_right', ...rules.map(r => 'enable_rule:' + r.name),
+            ...[...new Set(rules.map(siteOf))].flatMap(s => siteKeys.map(k => `site_setting:${k}:${s}`))];
         for (const key of keys) GM_addValueChangeListener(key, () => this.scheduleApply());
     },
     scheduleApply() {
@@ -1624,22 +1844,27 @@ const Settings = {
         this.timer = setTimeout(() => { this.timer = null; this.apply(); }, 50);
     },
     apply() {
-        for (const [key, def] of Object.entries(BASE_OPTIONS)) CFG[key] = GM_getValue(key, def.default_value);
-        const name = resolveEngineName();
-        const next = name === OFF_ENGINE ? null : name;
-        if (next !== Translator.preferred) {
-            console.log(next ? `[翻译机] 引擎改为「${next}」` : '[翻译机] 翻译已关闭');
-            Translator.use(next);
-            Translator.resetFailures();
-        }
-        if (!CFG.lazy_translate) Lazy.flush();
-        if (Translator.engine) Scanner.start(); // 未启动则启动, 已启动则按新的规则开关重新匹配并重扫
+        for (const [key, def] of Object.entries(BASE_OPTIONS)) CFG[key] = normBool(GM_getValue(key, def.default_value));
+        syncEngine();
+        if (!siteSetting('lazy_translate', GetActiveRule())) Lazy.flush();
+        Scanner.start(); // 未启动则启动, 已启动则按新的规则开关重新匹配并重扫
         if (IS_TOP) {
             if (!Panel.ball && GM_getValue('show_translate_ball', true)) initPanel();
             else Panel.sync(true);
         }
+        if (Panel.repaint) Panel.repaint(); // 面板里「默认·开/关」按新设置重绘
     },
 };
+
+// 按当前网站解析引擎(网站单独设置 > 全局), 有变化时切换
+function syncEngine() {
+    const name = resolveEngineName(GetActiveRule());
+    const next = name === OFF_ENGINE ? null : name;
+    if (next === Translator.preferred) return;
+    console.log(next ? `[翻译机] 引擎改为「${next}」` : '[翻译机] 翻译已关闭');
+    Translator.use(next);
+    Translator.resetFailures();
+}
 
 /* ============================ 启动 ============================ */
 
@@ -1647,10 +1872,11 @@ async function bootstrap() {
     if (typeof __TEST__ !== 'undefined') return; // 测试环境只加载定义
     if (IS_TOP) registerMenus();
     await Cache.init();
-    const name = resolveEngineName();
+    const name = resolveEngineName(GetActiveRule());
     Translator.use(name === OFF_ENGINE ? null : name);
-    if (Translator.engine) Scanner.start();
-    else console.log('[翻译机] 翻译已关闭');
+    // 始终启动: 全局或本站关闭时也要监听站内跳转, 跳到单独开启了翻译的网站/页面后才能开始翻译
+    Scanner.start();
+    if (!Translator.engine) console.log('[翻译机] 翻译已关闭');
     if (IS_TOP && !Panel.ball && GM_getValue('show_translate_ball', true)) initPanel(); // 启动期间菜单可能已创建过面板
     // 冷却结束、切换引擎: 重扫页面并刷新悬浮球状态
     Translator.onChange(() => { Scanner.schedule(); Panel.sync(); });
