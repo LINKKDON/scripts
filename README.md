@@ -1,13 +1,15 @@
-# js
+# scripts
 
-Shadowrocket / Surge 用的脚本与模块集合。
+个人脚本集合：Shadowrocket / Surge 模块，以及浏览器用户脚本（Tampermonkey）。
 
 ## 文件
 
 | 路径 | 说明 |
 |---|---|
+| `spotify.sgmodule` | Spotify 模块（jsDelivr 版，脚本地址钉到具体 commit） |
+| `spotify-raw.sgmodule` | Spotify 模块（GitHub 直链版，脚本地址跟随 `main`） |
 | `js/spotify-sr.js` | Spotify 单文件脚本（protobufjs bundle + schema + 请求/响应双阶段逻辑） |
-| `spotify.sgmodule` | Shadowrocket 模块，引用上面的脚本 |
+| `userscripts/translator.user.js` | 翻译机（修复版）：把常用社交网站的内容翻译成中文 |
 
 ## Spotify
 
@@ -19,6 +21,7 @@ Shadowrocket / Surge 用的脚本与模块集合。
 - 账户属性改写：`type=premium`、`ads=false`、`on-demand=true`、`unrestricted=true`、`player-license=premium`
 - 账户页 Free → Premium（`identity/v3/user/username` JSON 改写）
 - 进度条可拖动
+- 拒绝 Spotify 的 QUIC（迫使回退 TCP 以便 MITM）并拦截遥测端点
 
 ### 相对上游的两处关键修改
 
@@ -27,11 +30,17 @@ Shadowrocket / Surge 用的脚本与模块集合。
 
 ### 使用方法
 
+二选一导入 Shadowrocket：
+
 ```
+# jsDelivr 版（国内访问较稳）
 https://cdn.jsdelivr.net/gh/LINKKDON/scripts@main/spotify.sgmodule
+
+# GitHub 直链版（脚本始终是 main 最新）
+https://raw.githubusercontent.com/LINKKDON/scripts/main/spotify-raw.sgmodule
 ```
 
-导入 Shadowrocket 后必须确认：
+导入后必须确认：
 
 - 模块已启用
 - HTTPS 解密（MITM）已开
@@ -44,12 +53,43 @@ https://cdn.jsdelivr.net/gh/LINKKDON/scripts@main/spotify.sgmodule
 
 ### 更新脚本后
 
-jsDelivr 有 12 小时缓存，推完要 purge：
+- **jsDelivr 版**：`spotify.sgmodule` 里的 `script-path` 钉在具体 commit（绕开 `@main` 的分支缓存）。更新 `js/spotify-sr.js` 后要把这里的 commit 改成新的，再 purge 模块本身（jsDelivr 有 12 小时缓存）：
 
-```
-https://purge.jsdelivr.net/gh/LINKKDON/scripts@main/js/spotify-sr.js
-```
+  ```
+  https://purge.jsdelivr.net/gh/LINKKDON/scripts@main/spotify.sgmodule
+  ```
 
-## 说明
+- **GitHub 直链版**：直接跟随 `main`，推送后几分钟内生效。
+
+### 说明
 
 脚本会改写 `*.spclient.spotify.com` 的响应体，属于本地 MITM 改写，仅影响本机客户端表现。服务端若按账号做标记（强制登出等），本地改写无法绕过。
+
+## 翻译机（修复版）
+
+基于 HolynnChen「翻译机」0.99 修复重构的 Tampermonkey 脚本。把社交网站上的帖子、评论翻译成中文，浏览器直接请求翻译服务，不经过中间服务器。
+
+### 安装 / 更新
+
+装好 Tampermonkey 后，在浏览器打开：
+
+```
+https://raw.githubusercontent.com/LINKKDON/scripts/main/userscripts/translator.user.js
+```
+
+脚本的 `@updateURL` / `@downloadURL` 指向这个地址，Tampermonkey 会按设置的间隔自动检查更新，也可以在管理面板里手动「检查更新」。推送新版本时必须提高 `@version`，否则不会被识别为更新。
+
+### 支持的网站
+
+X（Twitter）、YouTube、Facebook、Reddit、5ch、Discord、Telegram Web、Quora、TikTok、Instagram、Threads、GitHub、Bluesky。
+
+### 翻译引擎
+
+- 免 Key：必应、谷歌、有道（mobile）、彩云小译。谷歌在国内需要代理。
+- 需 Key：DeepL API、微软 Azure、Google Cloud，在控制面板里填写。
+- 当前引擎失败时，会自动切换到下一个可用引擎。切换只对当前页面生效，不改保存的选择，可在控制面板里关闭。
+
+### 注意
+
+- 和原版「翻译机」同时启用会重复翻译，装好后请停用原版。
+- 翻译缓存存在当前标签页的 `sessionStorage` 里，关闭标签页即清空。
