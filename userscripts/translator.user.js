@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         翻译机（修复版）
 // @namespace    http://tampermonkey.net/
-// @version      1.1.2
+// @version      1.1.3
 // @description  将常用社交网站的内容翻译为中文，直接请求翻译服务，不经过中间服务器。基于 HolynnChen「翻译机」0.99 修复重构。
 // @author       HolynnChen（原作者）
 // @homepageURL  https://github.com/LINKKDON/scripts
@@ -100,7 +100,8 @@ function parseJSON(text, label) {
     try { return JSON.parse(text); } catch (e) { throw new TranslateError(`${label}返回内容无法解析`); }
 }
 
-async function withRetry(task, times = 3, baseDelay = 600) {
+// shouldContinue: 返回 false 时立即放弃剩余重试(例如其他批次已切换引擎)
+async function withRetry(task, times = 3, baseDelay = 600, shouldContinue = null) {
     let lastErr;
     for (let i = 0; i < times; i++) {
         try {
@@ -108,7 +109,11 @@ async function withRetry(task, times = 3, baseDelay = 600) {
         } catch (err) {
             lastErr = err;
             if (err && err.fatal) break;
-            if (i < times - 1) await sleep(baseDelay * 2 ** i + Math.random() * 300);
+            if (shouldContinue && !shouldContinue()) break;
+            if (i < times - 1) {
+                await sleep(baseDelay * 2 ** i + Math.random() * 300);
+                if (shouldContinue && !shouldContinue()) break;
+            }
         }
     }
     throw lastErr;
@@ -255,9 +260,13 @@ const Cache = {
                 for (const [k, v] of JSON.parse(json)) if (!this.map.has(k)) this.map.set(k, v);
             }
         } catch (err) {
-            console.warn('[翻译机] 读取缓存失败，已忽略', err);
+            // 解压失败(无 DecompressionStream)或数据损坏: 直接丢弃, 避免每次加载都重复失败
+            console.warn('[翻译机] 读取缓存失败，已丢弃', err);
+            try { ss.removeItem(this.KEY); } catch (e) { /* ignore */ }
         }
-        try { ss.removeItem('translate-merge-cache'); } catch (e) { /* 清理旧版压缩缓存 */ }
+        // 清理 0.99 版遗留数据: sessionStorage 压缩缓存 + localStorage 跨标签页同步键
+        try { ss.removeItem('translate-merge-cache'); } catch (e) { /* ignore */ }
+        try { localStorage.removeItem('translate-merge-cache-sync'); } catch (e) { /* ignore */ }
     },
     key(engine, text) { return engine + '\u0001' + text; },
     get(key) {
@@ -562,7 +571,15 @@ const Translator = {
     queue: [],
     active: 0,
     timer: null,
+    FAILURE_COOLDOWN: 15000, // 所有引擎都失败后暂停请求的时长
+    downUntil: 0,
+    downErr: null,
+    preferred: null,         // 用户选择的引擎(自动切换不改变它)
     use(name) {
+        this.preferred = name;
+        this.switchTo(name);
+    },
+    switchTo(name) {
         this.engineName = name;
         this.engine = ENGINES[name] || null;
     },
@@ -570,7 +587,7 @@ const Translator = {
         if (!this.engine) throw new TranslateError('未选择翻译引擎', { fatal: true });
         const chunks = splitText(text, this.engine.maxChars || 1000);
         const results = await Promise.all(chunks.map(c => (c.trim() ? this.translateUnit(c) : Promise.resolve({ text: c, engine: null }))));
-        const engine = (results.find(r => r.engine) || {}).engine || this.engineName;
+        const engine = [...new Set(results.map(r => r.engine).filter(Boolean))].join(' + ') || this.engineName;
         const texts = results.map(r => r.text);
         return { text: chunks.length === 1 ? texts[0] : joinChunks(chunks, texts), engine };
     },
@@ -578,12 +595,13 @@ const Translator = {
         const key = Cache.key(this.engineName, text);
         const cached = Cache.get(key);
         if (cached != null) return Promise.resolve({ text: cached, engine: this.engineName });
-        if (this.inflight.has(key)) return this.inflight.get(key);
+        // 进行中的请求按原文去重(与引擎无关): 自动切换后同一原文不会重复请求
+        if (this.inflight.has(text)) return this.inflight.get(text);
         const promise = new Promise((resolve, reject) => {
-            this.queue.push({ text, key, resolve, reject });
+            this.queue.push({ text, resolve, reject }); // 缓存在完成时按实际引擎写入
             this.schedule();
-        }).finally(() => this.inflight.delete(key));
-        this.inflight.set(key, promise);
+        }).finally(() => this.inflight.delete(text));
+        this.inflight.set(text, promise);
         return promise;
     },
     schedule() {
@@ -617,10 +635,22 @@ const Translator = {
         const texts = batch.map(item => item.text);
         let lastErr;
         for (;;) {
+            if (this.isDown()) break;
             const name = this.engineName, engine = this.engine;
+            // 还有备用引擎时少重试一次以尽快切换; 其他批次已切换引擎或已进入冷却时, 立即放弃当前引擎
+            const retries = CFG.auto_switch && this.hasFallback(name) ? 2 : 3;
             try {
-                const results = await withRetry(() => translateWith(engine, texts));
-                this.tried.clear();
+                const results = await withRetry(() => translateWith(engine, texts), retries, 600,
+                    () => this.engineName === name && !this.isDown());
+                this.failedAt.delete(name);
+                // 冷却期间仍有引擎成功: 解除冷却并改用它
+                if (this.isDown()) {
+                    this.downUntil = 0;
+                    this.downErr = null;
+                    this.failedAt = this.failedSnapshot || new Map(); // 恢复冷却前的失败记录, 避免马上又去试已知故障的引擎
+                    this.failedAt.delete(name);
+                    this.switchTo(name);
+                }
                 batch.forEach((item, i) => {
                     const value = String(results[i] == null ? '' : results[i]);
                     if (value.trim()) Cache.set(Cache.key(name, item.text), value);
@@ -629,13 +659,18 @@ const Translator = {
                 return;
             } catch (err) {
                 lastErr = err;
-                if (!CFG.auto_switch || !this.switchFrom(name, err)) break;
+                if (err && typeof err === 'object' && !err.engine) err.engine = name; // 出错提示显示实际报错的引擎
+                if (!CFG.auto_switch) { if (!this.isDown()) this.markDown(err, name); break; } // 不切换, 只冷却
+                if (!this.switchFrom(name, err)) break;
             }
         }
-        batch.forEach(item => item.reject(lastErr));
+        const err = this.isDown() ? this.downErr : lastErr;
+        batch.forEach(item => item.reject(err));
     },
     // 自动切换: 仅当前页面生效, 不修改用户保存的引擎选择
-    tried: new Set(),
+    FAIL_TTL: 60000,         // 引擎失败后这段时间内不会再被自动切换选中
+    failedAt: new Map(),
+    recentlyFailed(n) { return Date.now() - (this.failedAt.get(n) || 0) < this.FAIL_TTL; },
     fallbackOrder() {
         return Object.keys(ENGINES).filter(n => {
             const e = ENGINES[n];
@@ -643,13 +678,36 @@ const Translator = {
         });
     },
     switchFrom(failedName, err) {
+        if (this.isDown()) return false;
         if (this.engineName !== failedName) return true; // 其他批次已切换, 直接用新引擎重试
-        this.tried.add(failedName);
-        const next = this.fallbackOrder().find(n => !this.tried.has(n));
-        if (!next) return false;
+        this.failedAt.set(failedName, Date.now());
+        const next = this.fallbackOrder().find(n => !this.recentlyFailed(n));
+        if (!next) { this.markDown(err); return false; }
         console.warn(`[翻译机] 「${failedName}」不可用（${(err && err.message) || err}），本页自动切换为「${next}」`);
-        this.use(next);
+        this.switchTo(next);
         return true;
+    },
+    hasFallback(name) {
+        return this.fallbackOrder().some(n => n !== name && !this.recentlyFailed(n));
+    },
+    isDown() { return Date.now() < this.downUntil; },
+    // 全部引擎失败(或关闭自动切换时当前引擎失败): 进入冷却期, 期间新请求直接失败, 不再占用并发;
+    // 冷却后从用户选择的引擎重新开始
+    markDown(err, single) {
+        const msg = (err && err.message) || String(err);
+        this.downUntil = Date.now() + this.FAILURE_COOLDOWN;
+        const what = single ? `「${single}」不可用` : '所有翻译引擎均不可用';
+        this.downErr = new TranslateError(`${what}（${msg}），${this.FAILURE_COOLDOWN / 1000} 秒内暂停请求`);
+        this.failedSnapshot = new Map(this.failedAt);
+        this.failedAt.clear();
+        if (this.preferred && ENGINES[this.preferred]) this.switchTo(this.preferred);
+        console.warn('[翻译机] ' + this.downErr.message);
+    },
+    resetFailures() {
+        this.downUntil = 0;
+        this.downErr = null;
+        this.failedSnapshot = null;
+        this.failedAt.clear();
     },
 };
 
@@ -733,6 +791,7 @@ function retryElement(element, spanNode) {
     spanNode.remove();
     delete element.dataset[MARK];
     claimed.delete(element);
+    Translator.resetFailures(); // 手动重试不受冷却限制
     Scanner.schedule();
 }
 
@@ -804,15 +863,21 @@ const githubParagraphFilter = items => items.filter(i => {
     return names.length > 1 || (names.length === 1 && names[0] === '#text');
 });
 
+// 延迟到下一轮事件循环插入(等站点自身渲染完成); 异步回调中的异常需要单独捕获
+const deferredSetter = options => setTimeout(() => {
+    if (!options.element.isConnected) return;
+    try { baseTextSetter(options); } catch (err) { console.warn('[翻译机] 插入译文失败', err); }
+}, 0);
+
 const rules = [
     {
         name: '推特通用',
-        matcher: /^https:\/\/([a-zA-Z0-9-]+\.)*twitter\.com\//,
+        matcher: /^https:\/\/([a-zA-Z0-9-]+\.)*twitter\.com(\/|$)/,
         options: twitterOptions(),
     },
     {
         name: 'x通用',
-        matcher: /^https:\/\/([a-zA-Z0-9-]+\.)*x\.com\//,
+        matcher: /^https:\/\/([a-zA-Z0-9-]+\.)*x\.com(\/|$)/,
         options: twitterOptions(),
     },
     {
@@ -851,13 +916,13 @@ const rules = [
         name: 'facebook通用',
         matcher: /^https:\/\/www\.facebook\.com\/.+/,
         options: [
-            { name: '帖子内容', selector: baseSelector('div[data-ad-comet-preview=message],div[role=article] div[id]'), textGetter: baseTextGetter, textSetter: options => setTimeout(baseTextSetter, 0, options) },
-            { name: '评论区', selector: baseSelector('div[role=article] div>span[dir=auto][lang]'), textGetter: baseTextGetter, textSetter: options => setTimeout(baseTextSetter, 0, options) },
+            { name: '帖子内容', selector: baseSelector('div[data-ad-comet-preview=message],div[role=article] div[id]'), textGetter: baseTextGetter, textSetter: deferredSetter },
+            { name: '评论区', selector: baseSelector('div[role=article] div>span[dir=auto][lang]'), textGetter: baseTextGetter, textSetter: deferredSetter },
         ],
     },
     {
         name: 'reddit通用',
-        matcher: /^https:\/\/www\.reddit\.com\/.*/,
+        matcher: /^https:\/\/((www|sh)\.)?reddit\.com(\/|$)/, // old.reddit.com 是旧版 DOM, 现有选择器不适用
         options: [
             { name: '帖子标题', selector: baseSelector('*[slot=title][id|=post-title]'), textGetter: baseTextGetter, textSetter: baseTextSetter },
             { name: '帖子内容', selector: baseSelector('div[slot=text-body]>div>div[id*=-post-rtjson-content]'), textGetter: baseTextGetter, textSetter: baseTextSetter },
@@ -963,9 +1028,13 @@ const GetActiveRule = () => rules.find(item => item.matcher.test(document.locati
 
 /* ============================ 扫描器(MutationObserver 替代 20ms 轮询) ============================ */
 
-function isOwnMutation(m) {
+// 与翻译无关的高频变更区域(YouTube 播放器控制栏的进度/时间、悬浮提示), 其中的变更不触发扫描
+// 注意: 字幕容器不能放进来, 「CC字幕」选项要靠字幕新增触发扫描
+const NOISY_SELECTOR = '.ytp-chrome-bottom,.ytp-tooltip';
+
+function isIgnorableMutation(m) {
     const target = m.target.nodeType === 1 ? m.target : m.target.parentElement;
-    if (target && isOwnNode(target)) return true;
+    if (target && (isOwnNode(target) || (target.closest && target.closest(NOISY_SELECTOR)))) return true;
     if (m.type === 'childList' && m.addedNodes.length && !m.removedNodes.length) {
         return Array.from(m.addedNodes).every(n => n.nodeType === 1 && n.classList.contains(NODE_CLASS));
     }
@@ -983,9 +1052,11 @@ const Scanner = {
         this.rule = GetActiveRule();
         console.log(this.rule ? `[翻译机] 使用【${this.rule.name}】规则，引擎：${Translator.engineName}` : '[翻译机] 当前无匹配规则');
         this.observer = new MutationObserver(mutations => {
-            if (mutations.some(m => !isOwnMutation(m))) this.schedule();
+            if (!this.rule) return; // 无匹配规则的页面/iframe(如直播聊天、广告)不做逐条过滤
+            if (mutations.some(m => !isIgnorableMutation(m))) this.schedule();
         });
-        this.observer.observe(document.documentElement, { childList: true, subtree: true, characterData: true });
+        // 不监听 characterData: 文本节点原地改写(字幕、计时器)频率高, 而待翻译内容总是以新增节点出现
+        this.observer.observe(document.documentElement, { childList: true, subtree: true });
         window.addEventListener('popstate', () => this.checkUrl());
         setInterval(() => this.checkUrl(), 500); // SPA 路由兜底检测, 开销很小
         this.schedule();
@@ -1017,11 +1088,11 @@ const Scanner = {
     process(el, rule, option) {
         let rawText = '';
         try { rawText = String(option.textGetter(el) || ''); } catch (err) { return; }
+        if (!rawText.trim()) return; // 内容尚未加载: 不标记, 等下次 DOM 变更再处理
         const text = (CFG.remove_url ? urlFilter(rawText) : rawText).trim();
-        if (!text) return; // 内容尚未加载: 不标记, 等下次 DOM 变更再处理
         claimed.add(el);
         el.dataset[MARK] = 'processed';
-        if (shouldSkip(text)) return;
+        if (!text || shouldSkip(text)) return; // 去掉链接后为空(纯链接帖)也标记, 避免反复读取
         const params = { element: el, translatorName: Translator.engineName, rawText, rule, option };
         // 成功/失败分开处理: 插入译文时的异常不能被当成翻译失败(否则会重复插入一段报错)
         Translator.translate(text).then(result => {
@@ -1033,6 +1104,7 @@ const Scanner = {
             if (!el.isConnected) return;
             console.warn('[翻译机] 翻译失败', err);
             params.error = (err && err.message) || '未知错误';
+            params.translatorName = (err && err.engine) || '翻译机'; // 冷却等非单一引擎的错误显示通用名称
             try { option.textSetter(params); } catch (e) { console.warn('[翻译机] 插入错误提示失败', e); }
         });
     },
