@@ -67,7 +67,7 @@ https://raw.githubusercontent.com/LINKKDON/scripts/main/spotify-raw.sgmodule
 
 ## 翻译机（修复版）
 
-基于 HolynnChen「翻译机」0.99 修复重构的 Tampermonkey 脚本。把社交网站上的帖子、评论翻译成中文，浏览器直接请求翻译服务，不经过中间服务器。
+基于 HolynnChen「翻译机」0.99 修复重构的 Tampermonkey 脚本。把社交网站、社区和游戏站上的帖子、评论翻译成中文，浏览器直接请求翻译服务，不经过中间服务器。
 
 ### 安装 / 更新
 
@@ -81,7 +81,18 @@ https://raw.githubusercontent.com/LINKKDON/scripts/main/userscripts/translator.u
 
 ### 支持的网站
 
-X（Twitter）、YouTube、Facebook、Reddit、5ch、Discord、Telegram Web、Quora、TikTok、Instagram、Threads、GitHub、Bluesky。
+- 社交：X（Twitter）、Facebook、Instagram、Threads、TikTok、Bluesky、Quora、5ch、Discord、Telegram Web。
+- 视频与直播：YouTube（评论、CC 字幕、直播聊天）、Twitch 聊天。
+- 社区：Reddit（新版与 old.reddit）、Hacker News、GitHub（Issue/PR/Discussion 标题与正文、评论、README）。
+- 游戏：Steam 商店（简介、关于此游戏、近期活动与公告、用户评测）、Steam 社区（评测、创意工坊标题/描述/留言、讨论帖）、Nexus Mods（模组简介/描述/评论、论坛帖子）。
+
+每个网站、每个翻译位置都可以在控制面板里单独开关。
+
+### 功能
+
+- 懒翻译：内容滚动到可视区附近才请求翻译，长页面不会一次性发出大量请求；可在控制面板关闭。CC 字幕始终立即翻译。
+- 设置即时生效：切换引擎、开关网站/选项、修改显示方式后无需刷新页面，多个标签页同步。
+- 引擎故障时自动暂停一段时间并静默重试，不会在页面上刷满报错；控制面板的「重试失败项」可立即重新翻译报错内容。
 
 ### 翻译引擎
 
@@ -93,3 +104,4 @@ X（Twitter）、YouTube、Facebook、Reddit、5ch、Discord、Telegram Web、Qu
 
 - 和原版「翻译机」同时启用会重复翻译，装好后请停用原版。
 - 翻译缓存存在当前标签页的 `sessionStorage` 里，关闭标签页即清空。
+- 直播聊天（YouTube、Twitch）消息量大时可能触发免费接口限流，进入暂停；不需要时可在控制面板关掉对应选项。

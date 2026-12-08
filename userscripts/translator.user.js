@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         翻译机（修复版）
 // @namespace    http://tampermonkey.net/
-// @version      1.1.4
+// @version      1.2.0
 // @description  将常用社交网站的内容翻译为中文，直接请求翻译服务，不经过中间服务器。基于 HolynnChen「翻译机」0.99 修复重构。
 // @author       HolynnChen（原作者）
 // @homepageURL  https://github.com/LINKKDON/scripts
@@ -23,6 +23,12 @@
 // @match        *://*.threads.com/*
 // @match        *://*.github.com/*
 // @match        *://*.bsky.app/*
+// @match        *://news.ycombinator.com/*
+// @match        *://www.twitch.tv/*
+// @match        *://m.twitch.tv/*
+// @match        *://store.steampowered.com/*
+// @match        *://steamcommunity.com/*
+// @match        *://*.nexusmods.com/*
 // @connect      www.bing.com
 // @connect      cn.bing.com
 // @connect      translate.googleapis.com
@@ -38,6 +44,7 @@
 // @grant        GM_getValue
 // @grant        GM_deleteValue
 // @grant        GM_registerMenuCommand
+// @grant        GM_addValueChangeListener
 // @require      https://cdn.jsdelivr.net/gh/Tampermonkey/utils@3b32b826e84ccc99a0a3e3d8d6e5ce0fa9834f23/requires/gh_2215_make_GM_xhr_more_parallel_again.js#sha256=aa8ec899cd6383602bc80a4a1120f3111fc03bdda5e79c35747efec6cc6bc762
 // @run-at       document-body
 // ==/UserScript==
@@ -59,6 +66,7 @@ const BASE_OPTIONS = {
     replace_translate: { declare: '替换式翻译', default_value: false, option_enable: true },
     compress_storage: { declare: '压缩缓存', default_value: false },
     auto_switch: { declare: '失败时自动切换引擎', default_value: true },
+    lazy_translate: { declare: '只翻译滚动到附近的内容', default_value: true },
 };
 const CFG = {};
 for (const [key, def] of Object.entries(BASE_OPTIONS)) CFG[key] = GM_getValue(key, def.default_value);
@@ -612,14 +620,24 @@ const Translator = {
     FAILURE_COOLDOWN: 15000, // 所有引擎都失败后暂停请求的时长
     downUntil: 0,
     downErr: null,
+    downTimer: null,
     preferred: null,         // 用户选择的引擎(自动切换不改变它)
+    listeners: new Set(),    // 状态变化(切换引擎/进入或解除冷却)的订阅者: 悬浮球状态、冷却结束后重扫
+    onChange(fn) { this.listeners.add(fn); },
+    emit() {
+        for (const fn of this.listeners) {
+            try { fn(); } catch (e) { console.warn('[翻译机] 状态回调出错', e); }
+        }
+    },
     use(name) {
         this.preferred = name;
         this.switchTo(name);
     },
     switchTo(name) {
+        const changed = this.engineName !== name;
         this.engineName = name;
         this.engine = ENGINES[name] || null;
+        if (changed) this.emit();
     },
     async translate(text) {
         if (!this.engine) throw new TranslateError('未选择翻译引擎', { fatal: true });
@@ -648,7 +666,7 @@ const Translator = {
     },
     takeBatch() {
         const engine = this.engine;
-        if (!engine.translateBatch) return [this.queue.shift()];
+        if (!engine || !engine.translateBatch) return [this.queue.shift()]; // 翻译已关闭时 run() 会直接拒绝
         const batch = [];
         let chars = 0;
         while (this.queue.length && batch.length < (engine.batchSize || 1)) {
@@ -673,7 +691,7 @@ const Translator = {
         const texts = batch.map(item => item.text);
         let lastErr;
         for (;;) {
-            if (this.isDown()) break;
+            if (this.isDown() || !this.engine) break; // 冷却中, 或翻译已在运行中被关闭
             const name = this.engineName, engine = this.engine;
             // 还有备用引擎时少重试一次以尽快切换; 其他批次已切换引擎或已进入冷却时, 立即放弃当前引擎
             const retries = CFG.auto_switch && this.hasFallback(name) ? 2 : 3;
@@ -688,6 +706,8 @@ const Translator = {
                     this.failedAt = this.failedSnapshot || new Map(); // 恢复冷却前的失败记录, 避免马上又去试已知故障的引擎
                     this.failedAt.delete(name);
                     this.switchTo(name);
+                    clearTimeout(this.downTimer);
+                    this.emit();
                 }
                 batch.forEach((item, i) => {
                     const value = String(results[i] == null ? '' : results[i]);
@@ -698,11 +718,13 @@ const Translator = {
             } catch (err) {
                 lastErr = err;
                 if (err && typeof err === 'object' && !err.engine) err.engine = name; // 出错提示显示实际报错的引擎
+                // 等待期间引擎已被用户或其他批次换掉: 不归咎当前选择的引擎, 直接用新引擎重试(关闭翻译则结束)
+                if (this.engineName !== name) { if (!this.engine) break; continue; }
                 if (!CFG.auto_switch) { if (!this.isDown()) this.markDown(err, name); break; } // 不切换, 只冷却
                 if (!this.switchFrom(name, err)) break;
             }
         }
-        const err = this.isDown() ? this.downErr : lastErr;
+        const err = this.isDown() ? this.downErr : (lastErr || new TranslateError('翻译已关闭', { fatal: true }));
         batch.forEach(item => item.reject(err));
     },
     // 自动切换: 仅当前页面生效, 不修改用户保存的引擎选择
@@ -736,10 +758,15 @@ const Translator = {
         this.downUntil = Date.now() + this.FAILURE_COOLDOWN;
         const what = single ? `「${single}」不可用` : '所有翻译引擎均不可用';
         this.downErr = new TranslateError(`${what}（${msg}），${this.FAILURE_COOLDOWN / 1000} 秒内暂停请求`);
+        // 冷却类错误: 页面上不逐条提示, 冷却结束后自动重试; Key 无效/额度用完等致命错误重试无用, 直接提示
+        this.downErr.cooldown = !(err && err.fatal);
         this.failedSnapshot = new Map(this.failedAt);
         this.failedAt.clear();
         if (this.preferred && ENGINES[this.preferred]) this.switchTo(this.preferred);
         console.warn('[翻译机] ' + this.downErr.message);
+        clearTimeout(this.downTimer);
+        this.downTimer = setTimeout(() => this.emit(), this.FAILURE_COOLDOWN + 50); // 冷却结束: 通知重扫与刷新状态
+        this.emit();
     },
     resetFailures() {
         this.downUntil = 0;
@@ -747,6 +774,8 @@ const Translator = {
         this.failedSnapshot = null;
         this.failedAt.clear();
         if (this.preferred && ENGINES[this.preferred]) this.switchTo(this.preferred); // 手动重试从用户选择的引擎重新开始
+        clearTimeout(this.downTimer);
+        this.emit();
     },
 };
 
@@ -791,6 +820,13 @@ async function translateWith(engine, texts) {
 const MARK = 'translate';            // data-translate 标记
 const NODE_CLASS = 'translate-processed-node';
 const claimed = new WeakSet();       // 正在处理/已处理的元素(弱引用, 不阻止 GC)
+const silentRetries = new WeakMap(); // 元素因冷却被静默重试的次数
+
+// 撤销标记, 让元素在下次扫描时重新处理(冷却、关闭翻译、规则变化、元素被移出页面时用)
+function release(el) {
+    if (el && el.dataset) delete el.dataset[MARK];
+    claimed.delete(el);
+}
 
 function isOwnNode(el) {
     return !!(el.closest && el.closest('.' + NODE_CLASS));
@@ -836,18 +872,21 @@ function optionSetting(key, rule, option) {
     return GM_getValue(`option_setting:${key}:${rule.name}-${option.name}`, CFG[key]);
 }
 
+let bulkRetry = false; // 「重试失败项」批量重试时只重置一次失败记录
 function retryElement(element, spanNode) {
     spanNode.remove();
-    delete element.dataset[MARK];
-    claimed.delete(element);
-    Translator.resetFailures(); // 手动重试不受冷却限制
+    release(element);
+    silentRetries.delete(element);
+    if (!bulkRetry) Translator.resetFailures(); // 手动重试不受冷却限制
     Scanner.schedule();
 }
 
 function baseTextSetter({ element, translatorName, text, rawText, rule, option, error }) {
-    const replace = !error && optionSetting('replace_translate', rule, option);
+    const replace = !error && !option.noReplace && optionSetting('replace_translate', rule, option); // 链接类标题不做替换, 否则链接失效
     const showInfo = optionSetting('show_info', rule, option);
-    const header = showInfo ? `-----------${translatorName}-----------\n\n` : '';
+    const compact = !!option.compact; // 聊天/标题/字幕: 译文紧跟原文, 不留大段空行
+    const header = !showInfo ? '' : compact ? `[${translatorName}] ` : `-----------${translatorName}-----------\n\n`;
+    const gap = compact ? '\n' : '\n\n';
     const spanNode = document.createElement('span');
     spanNode.className = NODE_CLASS;
     spanNode.dataset[MARK] = 'processed';
@@ -855,7 +894,10 @@ function baseTextSetter({ element, translatorName, text, rawText, rule, option, 
     const stop = ev => { ev.preventDefault(); ev.stopPropagation(); };
 
     if (error) {
-        spanNode.textContent = `\n\n${header}翻译出错：${error}（点击重试）`;
+        const brief = error.length > 40 ? error.slice(0, 40) + '…' : error; // 完整原因放在悬停提示里
+        spanNode.textContent = `${gap}${header}翻译出错：${brief}（点击重试）`;
+        spanNode.title = error;
+        spanNode.dataset.translateError = '1'; // 面板「重试失败项」据此批量重试
         spanNode.style.cursor = 'pointer';
         spanNode.style.opacity = '0.7';
         spanNode.addEventListener('click', ev => { stop(ev); retryElement(element, spanNode); });
@@ -876,7 +918,7 @@ function baseTextSetter({ element, translatorName, text, rawText, rule, option, 
         back.addEventListener('click', ev => { stop(ev); element.replaceChildren(spanNode); });
         element.replaceChildren(spanNode);
     } else {
-        spanNode.textContent = `\n\n${header}${text || '翻译异常'}`;
+        spanNode.textContent = `${gap}${header}${text || '翻译异常'}`;
         element.appendChild(spanNode);
     }
     unclamp(element);
@@ -918,6 +960,60 @@ const deferredSetter = options => setTimeout(() => {
     try { baseTextSetter(options); } catch (err) { console.warn('[翻译机] 插入译文失败', err); }
 }, 0);
 
+// GitHub: 按段落/列表项/小标题翻译; 跳过编辑框预览等用户自己正在写的内容
+const GH_BLOCKS = ':is(p, li:not(:has(p, ul, ol)), h1, h2, h3, h4, h5, h6)';
+const githubFilter = items => githubParagraphFilter(items).filter(i => !i.closest('form, .preview-content, .js-preview-body'));
+
+// 只保留最外层: 容器与其内部元素都命中时只翻译容器, 且祖先已处理过的不再重复翻译
+const outermost = items => items.filter(i =>
+    !(i.parentElement && i.parentElement.closest('[data-' + MARK + ']')) && !items.some(o => o !== i && o.contains(i)));
+
+// 类名被混淆的页面(Steam 新版商店页): 在容器内找直接含有较长文字的元素;
+// 默认跳过链接/按钮(用户名、游戏时长等)和筛选器(label、下拉列表项里的说明文字)
+// inside: 只取位于该选择器容器内的文字(如整张评测卡片是 [role=button] 时, 卡片本身不算要跳过的按钮)
+// visibleOnly: 跳过 display:none 的元素(Steam 活动卡片的悬停层里有一份重复的摘要)
+function ownTextOf(el) {
+    return Array.from(el.childNodes).filter(n => n.nodeType === 3).map(n => n.textContent).join('').trim();
+}
+function textBlockSelector(rootSelector, { minLen = 40, tags = 'div,p,span', allowLinks = false, inside = '', visibleOnly = false } = {}, extraSelector = '') {
+    const extra = extraSelector ? baseSelector(extraSelector) : null;
+    const skip = (allowLinks ? '' : 'a,') + '[role=button],button,label,[role=listitem],[role=dialog],[role=tooltip]';
+    return () => {
+        const out = [];
+        for (const root of document.querySelectorAll(rootSelector)) {
+            for (const el of root.querySelectorAll(tags)) {
+                if (el.dataset[MARK] || claimed.has(el) || isOwnNode(el)) continue;
+                if (el.parentElement && el.parentElement.closest('[data-' + MARK + ']')) continue; // 所在评测已翻译过: 不再单独翻译其中的剧透/小标题
+                if (el.querySelector('[data-' + MARK + ']')) continue; // 内部已有翻译过的块: 外层再翻会把译文也读进去
+                // inside 取 root 内最外层的匹配(卡片本身), 卡片里嵌套的 role=button(Read More、投票等)仍按按钮跳过
+                let box = inside ? el.closest(inside) : null;
+                while (box && box.parentElement) {
+                    const up = box.parentElement.closest(inside);
+                    if (!up || !root.contains(up)) break;
+                    box = up;
+                }
+                if (inside && (!box || !root.contains(box))) continue; // 卡片必须在 root 内, root 外层的匹配不算
+                const blocker = el.closest(skip);
+                // 只看 root 内部的链接/按钮; root 本身或其外层(如整张活动卡片外的 role=button)不算
+                if (blocker && blocker !== root && root.contains(blocker) && !(box && (blocker === box || blocker.contains(box)))) continue;
+                if (ownTextOf(el).length < minLen) continue;
+                if (visibleOnly && !el.getClientRects().length) continue;
+                if (out.some(o => o.contains(el))) continue;
+                out.push(el);
+            }
+        }
+        return extra ? out.concat(extra()) : out;
+    };
+}
+
+// Steam 社区评测卡片: 去掉卡片里的发布日期/抢先体验/免费获得等标记
+const steamCardText = e => Array.from(e.childNodes)
+    .filter(n => !(n.nodeType === 1 && n.matches('.date_posted,.early_access_review,.received_compensation')))
+    .map(n => (n.nodeName === 'BR' ? '\n' : n.textContent)).join('').trim();
+
+// 标题类元素: 只取第一个链接的文字(不含站点名等附加信息)
+const firstLinkText = sel => e => { const a = e.querySelector(sel); return a ? a.textContent : ''; };
+
 const rules = [
     {
         name: '推特通用',
@@ -928,6 +1024,14 @@ const rules = [
         name: 'x通用',
         matcher: /^https:\/\/([a-zA-Z0-9-]+\.)*x\.com(\/|$)/,
         options: twitterOptions(),
+    },
+    {
+        // 直播聊天: 独立页面或观看页里的聊天 iframe(/live_chat、/live_chat_replay)
+        name: 'youtube 直播聊天',
+        matcher: /^https:\/\/www\.youtube\.com\/live_chat/,
+        options: [
+            { name: '聊天内容', selector: baseSelector('yt-live-chat-text-message-renderer #message,yt-live-chat-paid-message-renderer #message'), textGetter: baseTextGetter, textSetter: baseTextSetter, compact: true },
+        ],
     },
     {
         // 修复: 原版 PC 通用规则也匹配 /shorts, 导致本规则在 PC 端永不生效
@@ -943,7 +1047,7 @@ const rules = [
         options: [
             { name: '评论区', selector: baseSelector('#content>#content-text'), textGetter: baseTextGetter, textSetter: expandSetter },
             { name: '视频简介', selector: baseSelector('#content>#description>.content,.ytd-text-inline-expander>.yt-core-attributed-string'), textGetter: baseTextGetter, textSetter: expandSetter },
-            { name: 'CC字幕', selector: baseSelector('.ytp-caption-segment'), textGetter: baseTextGetter, textSetter: baseTextSetter },
+            { name: 'CC字幕', selector: baseSelector('.ytp-caption-segment'), textGetter: baseTextGetter, textSetter: baseTextSetter, compact: true, eager: true },
         ],
     },
     {
@@ -970,12 +1074,23 @@ const rules = [
         ],
     },
     {
-        name: 'reddit通用',
-        matcher: /^https:\/\/((www|sh)\.)?reddit\.com(\/|$)/, // old.reddit.com 是旧版 DOM, 现有选择器不适用
+        name: 'reddit旧版',
+        matcher: /^https:\/\/old\.reddit\.com(\/|$)/,
         options: [
-            { name: '帖子标题', selector: baseSelector('*[slot=title][id|=post-title]'), textGetter: baseTextGetter, textSetter: baseTextSetter },
+            { name: '帖子标题', selector: baseSelector('.thing.link p.title'), textGetter: firstLinkText('a.title'), textSetter: baseTextSetter, compact: true, noReplace: true },
+            { name: '帖子内容', selector: baseSelector('.thing.link .usertext-body > div.md'), textGetter: baseTextGetter, textSetter: baseTextSetter },
+            { name: '评论区', selector: baseSelector('.thing.comment .usertext-body > div.md'), textGetter: baseTextGetter, textSetter: baseTextSetter },
+        ],
+    },
+    {
+        name: 'reddit通用',
+        matcher: /^https:\/\/((www|sh)\.)?reddit\.com(\/|$)/, // old.reddit.com 见上一条规则
+        options: [
+            // 信息流里标题是链接: 不做替换, 否则点击只会切换原文而无法跳转(与旧版一致)
+            { name: '帖子标题', selector: baseSelector('*[slot=title][id|=post-title]'), textGetter: baseTextGetter, textSetter: baseTextSetter, compact: true, noReplace: true },
             { name: '帖子内容', selector: baseSelector('div[slot=text-body]>div>div[id*=-post-rtjson-content]'), textGetter: baseTextGetter, textSetter: baseTextSetter },
-            { name: '评论区', selector: baseSelector('div[slot=comment]>div[id$=-post-rtjson-content]'), textGetter: baseTextGetter, textSetter: baseTextSetter },
+            // 评论外层 #t1_xxx-comment-rtjson-content 包着内层 #t1_xxx-post-rtjson-content, 只取外层避免重复翻译
+            { name: '评论区', selector: baseSelector('div[slot=comment][id$=-comment-rtjson-content]'), textGetter: baseTextGetter, textSetter: baseTextSetter },
         ],
     },
     {
@@ -1057,10 +1172,13 @@ const rules = [
     },
     {
         name: 'github',
-        matcher: /^https:\/\/github\.com\/[^/]+\/[^/]+\/\w+\/\d+/,
+        // 新版 Issue(React)、PR、Discussion、README 与 .md 文档; 旧版 task-lists 表格结构已不再使用
+        matcher: /^https:\/\/github\.com\//,
         options: [
-            { name: 'issues', selector: baseSelector('.edit-comment-hide > task-lists > table > tbody > tr > td > p', githubParagraphFilter), textGetter: baseTextGetter, textSetter: baseTextSetter },
-            { name: 'discussions', selector: baseSelector('.edit-comment-hide > task-lists > table > tbody > tr > td > p', githubParagraphFilter), textGetter: baseTextGetter, textSetter: baseTextSetter },
+            // Issue: bdi.markdown-title; Discussion: h1 .js-issue-title; PR(新版): h1 内类名带 markdownTitle__ 哈希后缀
+            { name: '标题', selector: baseSelector('bdi.markdown-title[data-testid=issue-title],h1 .markdown-title,h1 [class*=markdownTitle]', outermost), textGetter: baseTextGetter, textSetter: baseTextSetter, compact: true, noReplace: true },
+            { name: '正文与评论', selector: baseSelector(`.markdown-body:not(article) ${GH_BLOCKS}`, githubFilter), textGetter: baseTextGetter, textSetter: baseTextSetter },
+            { name: 'README与文档', selector: baseSelector(`article.markdown-body ${GH_BLOCKS}`, githubFilter), textGetter: baseTextGetter, textSetter: baseTextSetter },
         ],
     },
     {
@@ -1069,6 +1187,64 @@ const rules = [
         options: [
             { name: '主页帖子', selector: baseSelector('div[dir=auto][data-testid=postText]'), textGetter: baseTextGetter, textSetter: baseTextSetter },
             { name: '内容帖子与回复', selector: baseSelector('div[data-testid^="postThreadItem-by"] div[dir=auto][data-word-wrap]'), textGetter: baseTextGetter, textSetter: baseTextSetter },
+        ],
+    },
+    {
+        name: 'hacker news',
+        matcher: /^https:\/\/news\.ycombinator\.com\//,
+        options: [
+            { name: '标题', selector: baseSelector('span.titleline'), textGetter: firstLinkText(':scope > a'), textSetter: baseTextSetter, compact: true, noReplace: true },
+            { name: '正文', selector: baseSelector('.toptext'), textGetter: baseTextGetter, textSetter: baseTextSetter },
+            { name: '评论', selector: baseSelector('.commtext'), textGetter: baseTextGetter, textSetter: baseTextSetter },
+        ],
+    },
+    {
+        name: 'twitch聊天',
+        matcher: /^https:\/\/(www\.|m\.)?twitch\.tv\//,
+        options: [
+            { name: '聊天内容', selector: baseSelector('[data-a-target="chat-line-message-body"]'), textGetter: baseTextGetter, textSetter: baseTextSetter, compact: true },
+        ],
+    },
+    {
+        name: 'steam商店评测',
+        matcher: /^https:\/\/store\.steampowered\.com\/app\//,
+        options: [
+            { name: '简介', selector: baseSelector('.game_description_snippet'), textGetter: baseTextGetter, textSetter: baseTextSetter },
+            // 新式 BBCode 描述按段落/列表项/小标题翻译; 老游戏的纯文本描述整块翻译; 另含抢先体验说明
+            { name: '关于此游戏', selector: baseSelector('#game_area_description :is(p.bb_paragraph, li, h2.bb_tag),#game_area_description:not(:has(.bb_paragraph)),#devnotes_expander', outermost), textGetter: baseTextGetter, textSetter: baseTextSetter },
+            // 活动卡片整体是链接: 只取标题与摘要(div), 日期(span)和 NEWS 标签不翻译
+            { name: '近期活动与公告', selector: textBlockSelector('[data-featuretarget="events-row"] a.OtherEvents_EventCtn', { minLen: 6, tags: 'div', allowLinks: true, visibleOnly: true }), textGetter: baseTextGetter, textSetter: baseTextSetter, compact: true, noReplace: true },
+            // 新版评测卡片整体是 [role=button]: 只取卡片内文字, 卡片外的「显示 N 篇符合筛选条件的评测」和筛选说明不取
+            { name: '用户评测', selector: textBlockSelector('[data-featuretarget="appreviews"]', { minLen: 40, inside: '[role=button]' }, '.review_box .content'), textGetter: baseTextGetter, textSetter: baseTextSetter },
+        ],
+    },
+    {
+        name: 'steam社区',
+        matcher: /^https:\/\/steamcommunity\.com\//,
+        options: [
+            { name: '用户评测', selector: baseSelector('.apphub_CardTextContent,#ReviewText'), textGetter: steamCardText, textSetter: baseTextSetter },
+            { name: '创意工坊标题', selector: baseSelector('.workshopItemTitle'), textGetter: baseTextGetter, textSetter: baseTextSetter, compact: true },
+            // 模组描述与指南简介都是 #highlightContent; 指南各小节是 .subSectionDesc
+            { name: '创意工坊描述', selector: baseSelector('.workshopItemDescription,#highlightContent,.subSectionDesc', outermost), textGetter: baseTextGetter, textSetter: baseTextSetter },
+            { name: '讨论标题', selector: baseSelector('.forum_op .topic'), textGetter: baseTextGetter, textSetter: baseTextSetter, compact: true },
+            { name: '留言与讨论', selector: baseSelector('.commentthread_comment_text,.forum_op .content'), textGetter: baseTextGetter, textSetter: baseTextSetter },
+        ],
+    },
+    {
+        name: 'nexusmods论坛',
+        matcher: /^https:\/\/forums\.nexusmods\.com\//,
+        options: [
+            { name: '帖子标题', selector: baseSelector('h1.ipsType_pageTitle,h1.ipsTitle'), textGetter: baseTextGetter, textSetter: baseTextSetter, compact: true },
+            { name: '帖子内容', selector: baseSelector('[data-role="commentContent"]', outermost), textGetter: baseTextGetter, textSetter: baseTextSetter },
+        ],
+    },
+    {
+        name: 'nexusmods',
+        matcher: /^https:\/\/(www\.)?nexusmods\.com\//,
+        options: [
+            { name: '模组简介', selector: baseSelector('.container.tab-description > p'), textGetter: baseTextGetter, textSetter: baseTextSetter },
+            { name: '模组描述', selector: baseSelector('.mod_description_container'), textGetter: baseTextGetter, textSetter: baseTextSetter },
+            { name: '评论', selector: baseSelector('.comment-content-text'), textGetter: baseTextGetter, textSetter: baseTextSetter },
         ],
     },
 ];
@@ -1090,6 +1266,42 @@ function isIgnorableMutation(m) {
     return false;
 }
 
+// 延迟翻译: 元素滚动到可视区附近(上下 800px)才发请求, 省付费额度, 也少触发免费接口限流
+const Lazy = {
+    MARGIN: '800px 0px',
+    io: null,
+    jobs: new Map(),
+    sweepTimer: null,
+    observe(el, job) {
+        if (typeof IntersectionObserver !== 'function') { job(); return; }
+        if (!this.io) {
+            this.io = new IntersectionObserver(entries => {
+                for (const entry of entries) {
+                    if (!entry.isIntersecting) continue;
+                    const run = this.jobs.get(entry.target);
+                    this.forget(entry.target);
+                    if (run) run();
+                }
+            }, { rootMargin: this.MARGIN });
+        }
+        this.jobs.set(el, job);
+        this.io.observe(el);
+        if (!this.sweepTimer) this.sweepTimer = setInterval(() => this.sweep(), 30000);
+    },
+    forget(el) {
+        this.jobs.delete(el);
+        if (this.io) this.io.unobserve(el);
+    },
+    // 被站点移出页面(虚拟列表回收等)的元素: 停止观察并撤销标记, 避免长时间挂着占内存
+    sweep() {
+        for (const el of [...this.jobs.keys()]) if (!el.isConnected) { this.forget(el); release(el); }
+    },
+    // 关闭延迟翻译时: 立即执行所有等待中的任务
+    flush() {
+        for (const [el, run] of [...this.jobs]) { this.forget(el); run(); }
+    },
+};
+
 const Scanner = {
     THROTTLE: 150,
     rule: null,
@@ -1097,11 +1309,12 @@ const Scanner = {
     timer: null,
     observer: null,
     start() {
+        if (this.observer) { this.refreshRule(); return; } // 已启动: 设置变更后再次调用只刷新规则
         this.url = location.href;
         this.rule = GetActiveRule();
         console.log(this.rule ? `[翻译机] 使用【${this.rule.name}】规则，引擎：${Translator.engineName}` : '[翻译机] 当前无匹配规则');
         this.observer = new MutationObserver(mutations => {
-            if (!this.rule) return; // 无匹配规则的页面/iframe(如直播聊天、广告)不做逐条过滤
+            if (!this.rule) return; // 无匹配规则的页面/iframe(如广告)不做逐条过滤
             if (mutations.some(m => !isIgnorableMutation(m))) this.schedule();
         });
         // 不监听 characterData: 文本节点原地改写(字幕、计时器)频率高, 而待翻译内容总是以新增节点出现
@@ -1113,9 +1326,12 @@ const Scanner = {
     checkUrl() {
         if (location.href === this.url) return;
         this.url = location.href;
+        this.refreshRule('检测到URL变更，');
+    },
+    refreshRule(reason = '') {
         const next = GetActiveRule();
         if (next !== this.rule) {
-            console.log(next ? `[翻译机] 检测到URL变更，改为使用【${next.name}】规则` : '[翻译机] 检测到URL变更，当前无匹配规则');
+            console.log(next ? `[翻译机] ${reason}改为使用【${next.name}】规则` : `[翻译机] ${reason}当前无匹配规则`);
             this.rule = next;
         }
         this.schedule();
@@ -1135,6 +1351,7 @@ const Scanner = {
         }
     },
     process(el, rule, option) {
+        if (Translator.isDown()) return; // 冷却中: 先不认领, 冷却结束后重扫时再处理, 不在页面上刷一片报错
         let rawText = '';
         try { rawText = String(option.textGetter(el) || ''); } catch (err) { return; }
         if (!rawText.trim()) return; // 内容尚未加载: 不标记, 等下次 DOM 变更再处理
@@ -1142,15 +1359,35 @@ const Scanner = {
         claimed.add(el);
         el.dataset[MARK] = 'processed';
         if (!text || shouldSkip(text)) return; // 去掉链接后为空(纯链接帖)也标记, 避免反复读取
+        const job = () => this.translateElement(el, rule, option, text, rawText);
+        // 默认等元素滚动到可视区附近再请求翻译; 字幕等即时内容不等待
+        if (option.eager || !CFG.lazy_translate) job();
+        else Lazy.observe(el, job);
+    },
+    translateElement(el, rule, option, text, rawText) {
+        if (!el.isConnected) { release(el); return; }
+        // 等待期间翻译被关闭、规则或选项被关掉、进入冷却, 或元素被站点复用成别的内容: 撤销标记, 交给之后的扫描重新处理
+        let current = rawText;
+        try { current = String(option.textGetter(el) || ''); } catch (e) { /* 读取失败时沿用认领时的文本 */ }
+        const enabled = GM_getValue(`enable_option:${rule.name}-${option.name}`, true);
+        if (!Translator.engine || this.rule !== rule || !enabled || Translator.isDown() || current !== rawText) { release(el); return; }
         const params = { element: el, translatorName: Translator.engineName, rawText, rule, option };
         // 成功/失败分开处理: 插入译文时的异常不能被当成翻译失败(否则会重复插入一段报错)
         Translator.translate(text).then(result => {
             if (!el.isConnected) return;
+            if (!Translator.engine) { release(el); return; } // 请求途中翻译被关闭: 不再插入译文
             params.text = result.text;
             params.translatorName = result.engine; // 显示实际完成翻译的引擎
             try { option.textSetter(params); } catch (err) { console.warn('[翻译机] 插入译文失败', err); }
         }, err => {
             if (!el.isConnected) return;
+            // 冷却或关闭翻译导致的失败: 静默撤销标记, 冷却结束后自动重试; 每个元素最多静默 2 次, 之后才显示报错
+            const tries = silentRetries.get(el) || 0;
+            if (!Translator.engine || (err && err.cooldown && tries < 2)) {
+                if (err && err.cooldown) silentRetries.set(el, tries + 1);
+                release(el);
+                return;
+            }
             console.warn('[翻译机] 翻译失败', err);
             params.error = (err && err.message) || '未知错误';
             params.translatorName = (err && err.engine) || '翻译机'; // 冷却等非单一引擎的错误显示通用名称
@@ -1176,16 +1413,20 @@ function promptApiKeys() {
         if (v === '-') GM_deleteValue('apikey:' + name);
         else if (v) GM_setValue('apikey:' + name, v);
     }
-    alert('API Key 已保存，刷新页面后生效');
+    Translator.resetFailures(); // 新 Key 立即可用: 清掉之前因 Key 无效记下的失败
+    Scanner.schedule();
+    alert('API Key 已保存，立即生效');
 }
 
 function registerMenus() {
-    GM_registerMenuCommand('重置控制面板位置(刷新应用)', () => {
+    GM_registerMenuCommand('重置悬浮球位置', () => {
         GM_setValue('position_top', '9px');
         GM_setValue('position_right', '9px');
+        Settings.scheduleApply();
     });
-    GM_registerMenuCommand('全局隐藏/展示悬浮球(刷新应用)', () => {
+    GM_registerMenuCommand('隐藏/显示悬浮球', () => {
         GM_setValue('show_translate_ball', !GM_getValue('show_translate_ball', true));
+        Settings.scheduleApply();
     });
     GM_registerMenuCommand('设置 API Key（DeepL / Azure / Google Cloud）', promptApiKeys);
     GM_registerMenuCommand('清空翻译缓存', () => { Cache.clear(); alert('翻译缓存已清空'); });
@@ -1211,13 +1452,20 @@ function initPanel() {
     const shadow = host.attachShadow({ mode: 'closed' });
 
     const title = h('p', { style: 'margin:5px 0;font-size:20px;', textContent: '控制面板' });
-    const dirty = () => { title.textContent = '控制面板（请刷新以应用）'; };
+    // 设置立即生效(已翻译的内容保持不变, 新内容按新设置处理)
+    let flash = null;
+    const applied = () => {
+        Settings.scheduleApply();
+        title.textContent = '控制面板（已应用）';
+        clearTimeout(flash);
+        flash = setTimeout(() => { title.textContent = '控制面板'; }, 1500);
+    };
     const row = 'display:flex;align-items:center;gap:4px;margin:5px 0';
 
     const choice = GM_getValue('translate_choice', DEFAULT_ENGINE);
     const select = h('select', {
         style: 'height:35px;min-width:140px;background-color:#fff;border-radius:17.5px;text-align-last:center;color:#000;margin:5px 0',
-        onchange: () => { GM_setValue('translate_choice', select.value); dirty(); updateKeyHint(); },
+        onchange: () => { GM_setValue('translate_choice', select.value); applied(); updateKeyHint(); },
     }, [...Object.keys(ENGINES), OFF_ENGINE].map(n => h('option', { value: n, textContent: n })));
     select.value = ENGINES[choice] || choice === OFF_ENGINE ? choice : DEFAULT_ENGINE;
 
@@ -1226,10 +1474,11 @@ function initPanel() {
         keyHint.textContent = /需Key/.test(select.value) ? '该引擎需要 API Key，请点击下方「设置 API Key」' : '';
     };
     updateKeyHint();
+    const status = h('div', { style: 'font-size:12px;color:#555;margin:2px 0;text-align:center;max-width:320px' });
 
     const ruleDetails = h('details', { style: 'margin:5px 0' }, h('summary', { textContent: '启用规则' }),
         rules.map(r => h('label', { style: row },
-            h('input', { type: 'checkbox', checked: GM_getValue('enable_rule:' + r.name, true), onchange: e => { GM_setValue('enable_rule:' + r.name, e.target.checked); dirty(); } }),
+            h('input', { type: 'checkbox', checked: GM_getValue('enable_rule:' + r.name, true), onchange: e => { GM_setValue('enable_rule:' + r.name, e.target.checked); applied(); } }),
             r.name)));
 
     const currentDetails = h('details', { style: 'display:none;margin:5px 0' });
@@ -1243,7 +1492,7 @@ function initPanel() {
             const enableKey = `enable_option:${rule.name}-${option.name}`;
             const fieldset = h('fieldset', {}, h('legend', { textContent: option.name }),
                 h('label', { style: row }, '启用翻译',
-                    h('input', { type: 'checkbox', checked: GM_getValue(enableKey, true), onchange: e => { GM_setValue(enableKey, e.target.checked); dirty(); } })));
+                    h('input', { type: 'checkbox', checked: GM_getValue(enableKey, true), onchange: e => { GM_setValue(enableKey, e.target.checked); applied(); } })));
             for (const [key, def] of Object.entries(BASE_OPTIONS)) {
                 if (!def.option_enable) continue;
                 const name = `${key}:${rule.name}-${option.name}`;
@@ -1253,9 +1502,9 @@ function initPanel() {
                         h('input', {
                             type: 'radio', name, value, checked: current === value,
                             onchange: () => {
-                                dirty();
                                 if (value === '') GM_deleteValue('option_setting:' + name);
                                 else GM_setValue('option_setting:' + name, value === 'true');
+                                applied();
                             },
                         }), label))));
             }
@@ -1264,22 +1513,31 @@ function initPanel() {
     };
 
     const baseChecks = Object.entries(BASE_OPTIONS).map(([key, def]) => h('label', { style: row },
-        h('input', { type: 'checkbox', checked: CFG[key], onchange: e => { GM_setValue(key, e.target.checked); dirty(); } }),
+        h('input', { type: 'checkbox', checked: CFG[key], onchange: e => { GM_setValue(key, e.target.checked); applied(); } }),
         def.declare));
 
     const btn = 'margin:0 4px;padding:4px 10px;border-radius:12px;border:1px solid #ccc;background:#f6f6f6;color:#000;cursor:pointer';
     const buttons = h('div', { style: 'margin:8px 0' },
         h('button', { style: btn, textContent: '设置 API Key', onclick: promptApiKeys }),
+        h('button', {
+            style: btn, textContent: '重试失败项', title: '解除暂停，从选择的引擎重新开始，并重新翻译页面上报错的内容',
+            onclick: () => {
+                Translator.resetFailures();
+                bulkRetry = true;
+                try { document.querySelectorAll('[data-translate-error]').forEach(s => s.click()); } finally { bulkRetry = false; }
+                Scanner.schedule();
+            },
+        }),
         h('button', { style: btn, textContent: '清空缓存', onclick: () => { Cache.clear(); title.textContent = '控制面板（缓存已清空）'; } }));
 
     const panel = h('div', { style: 'min-height:10vh;min-width:10vw;max-height:85vh;overflow:auto;display:flex;flex-direction:column;align-items:center;padding:10px;color:#000;font-size:14px' },
-        title, select, keyHint, ruleDetails, currentDetails, baseChecks, buttons);
+        title, select, keyHint, status, ruleDetails, currentDetails, baseChecks, buttons);
     const dialog = h('div', { style: 'padding:0;border-radius:10px;background-color:#fff;box-shadow:0 0 5px 4px rgba(0,0,0,0.3);' }, panel);
     const mask = h('div', {
         style: 'display:none;position:fixed;height:100vh;width:100vw;z-index:99999;top:0;left:0;overflow:hidden;background-color:rgba(0,0,0,0.4);justify-content:center;align-items:center;visibility:visible;',
         onclick: e => { if (e.target === mask) mask.style.display = 'none'; },
     }, dialog);
-    const open = () => { renderCurrentRule(); mask.style.display = 'flex'; };
+    const open = () => { renderCurrentRule(); Panel.sync(); mask.style.display = 'flex'; };
 
     const ball = h('div', {
         title: '翻译机控制面板（可拖动）',
@@ -1316,8 +1574,72 @@ function initPanel() {
     ball.addEventListener('pointercancel', () => { drag = null; });
 
     shadow.append(mask, ball);
-    if (CFG.fullscrenn_hidden) document.addEventListener('fullscreenchange', () => { ball.style.display = document.fullscreenElement ? 'none' : 'flex'; });
+    Object.assign(Panel, { ball, mask, status });
+    document.addEventListener('fullscreenchange', () => Panel.sync());
+    Panel.sync();
 }
+
+// 悬浮球与面板状态: 位置/显示、当前引擎、冷却提示(红框=暂停中, 橙框=已自动切换到备用引擎)
+const Panel = {
+    ball: null,
+    mask: null,
+    status: null,
+    // withPosition: 只在设置变更时同步位置, 避免拖动途中被状态刷新拉回原位
+    sync(withPosition = false) {
+        if (!IS_TOP || !this.ball) return;
+        const show = GM_getValue('show_translate_ball', true);
+        this.ball.style.display = !show || (CFG.fullscrenn_hidden && document.fullscreenElement) ? 'none' : 'flex';
+        if (!show) this.mask.style.display = 'none';
+        if (withPosition) {
+            this.ball.style.right = GM_getValue('position_right', '9px');
+            this.ball.style.top = GM_getValue('position_top', '9px');
+        }
+        const T = Translator;
+        const down = T.isDown();
+        const auto = !!(T.preferred && T.engineName && T.engineName !== T.preferred);
+        const msg = !T.preferred ? '翻译已关闭'
+            : down ? (T.downErr && T.downErr.message) || '翻译暂停中'
+            : auto ? `当前引擎：${T.engineName}（「${T.preferred}」不可用，已自动切换）`
+            : `当前引擎：${T.engineName}`;
+        this.ball.style.borderColor = down ? '#e33' : auto ? '#e90' : 'rgba(0,0,0,0.2)';
+        this.ball.style.borderWidth = down || auto ? '2px' : '1px';
+        this.ball.title = '翻译机控制面板（可拖动）\n' + msg;
+        if (this.status) {
+            this.status.textContent = msg;
+            this.status.style.color = down ? '#c00' : '#555';
+        }
+    },
+};
+
+// 设置即时生效: 面板/菜单/其他标签页修改设置后, 不用刷新页面
+const Settings = {
+    timer: null,
+    init() {
+        if (typeof GM_addValueChangeListener !== 'function') return; // 不支持监听时, 面板和菜单仍会直接调用 scheduleApply
+        const keys = [...Object.keys(BASE_OPTIONS), 'translate_choice', 'show_translate_ball', 'position_top', 'position_right', ...rules.map(r => 'enable_rule:' + r.name)];
+        for (const key of keys) GM_addValueChangeListener(key, () => this.scheduleApply());
+    },
+    scheduleApply() {
+        if (this.timer) return;
+        this.timer = setTimeout(() => { this.timer = null; this.apply(); }, 50);
+    },
+    apply() {
+        for (const [key, def] of Object.entries(BASE_OPTIONS)) CFG[key] = GM_getValue(key, def.default_value);
+        const name = resolveEngineName();
+        const next = name === OFF_ENGINE ? null : name;
+        if (next !== Translator.preferred) {
+            console.log(next ? `[翻译机] 引擎改为「${next}」` : '[翻译机] 翻译已关闭');
+            Translator.use(next);
+            Translator.resetFailures();
+        }
+        if (!CFG.lazy_translate) Lazy.flush();
+        if (Translator.engine) Scanner.start(); // 未启动则启动, 已启动则按新的规则开关重新匹配并重扫
+        if (IS_TOP) {
+            if (!Panel.ball && GM_getValue('show_translate_ball', true)) initPanel();
+            else Panel.sync(true);
+        }
+    },
+};
 
 /* ============================ 启动 ============================ */
 
@@ -1329,7 +1651,10 @@ async function bootstrap() {
     Translator.use(name === OFF_ENGINE ? null : name);
     if (Translator.engine) Scanner.start();
     else console.log('[翻译机] 翻译已关闭');
-    if (IS_TOP && GM_getValue('show_translate_ball', true)) initPanel();
+    if (IS_TOP && !Panel.ball && GM_getValue('show_translate_ball', true)) initPanel(); // 启动期间菜单可能已创建过面板
+    // 冷却结束、切换引擎: 重扫页面并刷新悬浮球状态
+    Translator.onChange(() => { Scanner.schedule(); Panel.sync(); });
+    Settings.init();
 }
 
 bootstrap().catch(err => console.error('[翻译机] 启动失败', err));
