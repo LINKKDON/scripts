@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         翻译机（修复版）
 // @namespace    http://tampermonkey.net/
-// @version      1.1.3
+// @version      1.1.4
 // @description  将常用社交网站的内容翻译为中文，直接请求翻译服务，不经过中间服务器。基于 HolynnChen「翻译机」0.99 修复重构。
 // @author       HolynnChen（原作者）
 // @homepageURL  https://github.com/LINKKDON/scripts
@@ -77,7 +77,7 @@ class TranslateError extends Error {
     }
 }
 
-const HTTP_HINT = { 400: '请求无效', 401: 'API Key 无效', 403: '无权限或 API Key 无效', 429: '请求过于频繁', 456: '额度已用完' };
+const HTTP_HINT = { 400: '请求无效', 401: '认证失败', 403: '访问被拒绝', 429: '请求过于频繁', 456: '额度已用完' };
 
 function request(details) {
     return new Promise((resolve, reject) => {
@@ -87,7 +87,7 @@ function request(details) {
             onload: res => {
                 if (res.status >= 200 && res.status < 300) return resolve(res);
                 const hint = HTTP_HINT[res.status] ? `（${HTTP_HINT[res.status]}）` : '';
-                reject(new TranslateError(`HTTP ${res.status}${hint}`, { fatal: [400, 401, 403, 456].includes(res.status), status: res.status }));
+                reject(new TranslateError(`HTTP ${res.status}${hint}`, { status: res.status })); // 是否致命由引擎决定(见 markFatalForKeyed)
             },
             onerror: () => reject(new TranslateError('网络错误')),
             ontimeout: () => reject(new TranslateError('请求超时')),
@@ -126,7 +126,7 @@ function urlFilter(text) { return text.replace(URL_RE, ''); }
 
 const NAMED_ENTITIES = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: '\u00a0' };
 function decodeEntities(str) {
-    return String(str).replace(/&(#x[0-9a-f]+|#\d+|[a-z]+);/gi, (m, e) => {
+    return String(str).replace(/&(#x[0-9a-f]+|#\d+|[a-z]+)[;；]/gi, (m, e) => {
         if (e[0] === '#') {
             const code = e[1] === 'x' || e[1] === 'X' ? parseInt(e.slice(2), 16) : parseInt(e.slice(1), 10);
             try { return String.fromCodePoint(code); } catch (err) { return m; }
@@ -330,12 +330,15 @@ const ENGINES = {
         maxChars: 1000,
         session: null,
         pending: null,
+        pendingCn: null,
         useCn: false,
         auth(force) {
             if (this.session && !force && Date.now() < this.session.expire) return Promise.resolve(this.session);
-            if (!this.pending) {
-                this.pending = (async () => {
-                    const base = this.useCn ? 'https://cn.bing.com' : 'https://www.bing.com';
+            // 正在鉴权的站点已被其他批次换掉时重新发起, 不复用旧站点的结果
+            if (!this.pending || this.pendingCn !== this.useCn) {
+                const wantCn = this.useCn;
+                const p = (async () => {
+                    const base = wantCn ? 'https://cn.bing.com' : 'https://www.bing.com';
                     const res = await request({ method: 'GET', url: base + '/translator', anonymous: true });
                     const html = res.responseText || '';
                     const IG = (/IG:"([^"]+)"/.exec(html) || [])[1];
@@ -344,30 +347,55 @@ const ENGINES = {
                     if (!IG || !abuse) throw new TranslateError('必应鉴权信息获取失败');
                     let origin = base;
                     try { if (res.finalUrl) origin = new URL(res.finalUrl).origin; } catch (e) { /* ignore */ }
+                    const cn = new URL(origin).hostname === 'cn.bing.com'; // 按实际落地站点记录(www 可能被跳转到 cn)
                     const ttl = Math.min(Number(abuse[3]) || 3600000, 3600000);
-                    this.session = { origin, IG, IID, sigKey: abuse[1], sig: abuse[2], seq: 1, expire: Date.now() + ttl - 60000 };
-                    return this.session;
-                })().finally(() => { this.pending = null; });
+                    const session = { cn, origin, IG, IID, sigKey: abuse[1], sig: abuse[2], seq: 1, expire: Date.now() + ttl - 60000 };
+                    // 鉴权期间站点已被换掉: 迟到的结果只给本次请求用, 不写入共享会话
+                    if (this.useCn === wantCn) { this.useCn = cn; this.session = session; }
+                    return session;
+                })().finally(() => { if (this.pending === p) this.pending = null; });
+                this.pending = p;
+                this.pendingCn = wantCn;
             }
             return this.pending;
         },
         async translate(text) {
+            // 站点不可用/被拦截/限流时丢弃会话并换另一个站点; cn 取自本次实际使用的站点, 避免并发批次重复翻转
+            const failover = cn => { if (this.useCn === cn) { this.session = null; this.useCn = !cn; } };
+            let s = null;
             for (let attempt = 0; attempt < 2; attempt++) {
-                const s = await this.auth(attempt > 0);
-                const res = await request({
-                    method: 'POST',
-                    url: `${s.origin}/ttranslatev3?isVertical=1&&IG=${s.IG}&IID=${s.IID}.${s.seq++}`,
-                    data: formBody({ fromLang: 'auto-detect', to: 'zh-Hans', text, tryFetchingGenderDebiasedTranslations: 'true', ['tok' + 'en']: s.sig, key: s.sigKey }),
-                    headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'Referer': s.origin + '/translator' },
-                    anonymous: true,
-                });
+                const tried = this.useCn;
+                s = null;
+                let res;
+                try {
+                    s = await this.auth(attempt > 0);
+                    res = await request({
+                        method: 'POST',
+                        url: `${s.origin}/ttranslatev3?isVertical=1&IG=${s.IG}&IID=${s.IID}.${s.seq++}`,
+                        data: formBody({ fromLang: 'auto-detect', to: 'zh-Hans', text, tryFetchingGenderDebiasedTranslations: 'true', ['tok' + 'en']: s.sig, key: s.sigKey }),
+                        headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'Referer': s.origin + '/translator' },
+                        anonymous: true,
+                    });
+                } catch (err) {
+                    failover(s ? s.cn : tried); // 鉴权失败/网络错误/被拦截: 下一次重试换站点
+                    throw err;
+                }
                 let data = null;
                 try { data = JSON.parse(res.responseText); } catch (e) { /* 验证页等非 JSON 响应 */ }
                 const item = Array.isArray(data) && data[0] && data[0].translations && data[0].translations[0];
                 if (item && typeof item.text === 'string') return item.text;
+                // 205: 会话过期或被限流, 同一会话重试没有意义: 立即换站点并报错
+                if (res.status === 205 || (data && data.statusCode === 205)) {
+                    failover(s.cn);
+                    throw new TranslateError('必应翻译被限流或会话失效（205）');
+                }
+                // 其他 JSON 错误(如 statusCode 400)通常由文本本身引起, 换会话/站点无用: 直接报错
+                if (data && typeof data === 'object' && !Array.isArray(data) && data.statusCode) {
+                    throw new TranslateError(`必应翻译返回异常（${data.statusCode}）`);
+                }
+                // 非 JSON(验证页等): 强制重新鉴权再试一次
             }
-            this.session = null;
-            this.useCn = !this.useCn; // 下次换另一个站点重新鉴权
+            failover(s.cn); // 重新鉴权后仍是验证页: 下次换另一个站点
             throw new TranslateError('必应翻译返回异常');
         },
     }),
@@ -451,13 +479,23 @@ const ENGINES = {
             }
             for (let attempt = 0; attempt < 2; attempt++) {
                 const s = await this.auth(attempt > 0); // jwt 失效时重新鉴权一次
-                const res = await request({
-                    method: 'POST',
-                    url: 'https://api.interpreter.caiyunai.com/v1/translator',
-                    timeout: 30000, // 彩云首个请求常需 10 秒以上
-                    headers: { 'Content-Type': 'application/json', 'X-Authorization': this.TOKEN, 'T-Authorization': s.jwt },
-                    data: JSON.stringify({ source: lines, trans_type: 'auto2zh', detect: true, browser_id: s.browser_id }),
-                });
+                let res;
+                try {
+                    res = await request({
+                        method: 'POST',
+                        url: 'https://api.interpreter.caiyunai.com/v1/translator',
+                        timeout: 30000, // 彩云首个请求常需 10 秒以上
+                        headers: { 'Content-Type': 'application/json', 'X-Authorization': this.TOKEN, 'T-Authorization': s.jwt },
+                        data: JSON.stringify({ source: lines, trans_type: 'auto2zh', detect: true, browser_id: s.browser_id }),
+                    });
+                } catch (err) {
+                    // jwt 过期时服务端返回 401/403: 丢弃缓存的 jwt, 重新鉴权再试一次
+                    if ([401, 403].includes(err.status)) {
+                        if (this.session === s) this.session = null;
+                        if (attempt === 0) continue;
+                    }
+                    throw err;
+                }
                 const data = parseJSON(res.responseText, '彩云小译');
                 if (Array.isArray(data.target) && data.target.length === lines.length) {
                     const out = data.target.map(caiyunDecode);
@@ -640,7 +678,7 @@ const Translator = {
             // 还有备用引擎时少重试一次以尽快切换; 其他批次已切换引擎或已进入冷却时, 立即放弃当前引擎
             const retries = CFG.auto_switch && this.hasFallback(name) ? 2 : 3;
             try {
-                const results = await withRetry(() => translateWith(engine, texts), retries, 600,
+                const results = await withRetry(() => translateWith(engine, texts).catch(err => { throw markFatalForKeyed(engine, err); }), retries, 600,
                     () => this.engineName === name && !this.isDown());
                 this.failedAt.delete(name);
                 // 冷却期间仍有引擎成功: 解除冷却并改用它
@@ -708,8 +746,19 @@ const Translator = {
         this.downErr = null;
         this.failedSnapshot = null;
         this.failedAt.clear();
+        if (this.preferred && ENGINES[this.preferred]) this.switchTo(this.preferred); // 手动重试从用户选择的引擎重新开始
     },
 };
+
+// 只有需要 API Key 的引擎才把 400/401/403/456 视为致命错误(不再重试); 免 Key 引擎的这些状态多为临时拦截/限流, 照常重试
+function markFatalForKeyed(engine, err) {
+    if (err && engine && engine.keyId && [400, 401, 403, 456].includes(err.status)) {
+        err.fatal = true;
+        // 400 也可能是请求本身有问题, 不一口咬定是 Key 的错
+        if (!/API Key/.test(err.message)) err.message += err.status === 400 ? '，请求无效或 API Key 无效' : '，请检查 API Key 与额度';
+    }
+    return err;
+}
 
 // 用指定引擎翻译一组文本: 按该引擎的长度/批量上限重新切分与合批
 async function translateWith(engine, texts) {
