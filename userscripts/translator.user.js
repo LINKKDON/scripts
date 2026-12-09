@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         翻译机（修复版）
 // @namespace    http://tampermonkey.net/
-// @version      1.4.0
+// @version      1.5.0
 // @description  将常用社交网站的内容翻译为中文，直接请求翻译服务，不经过中间服务器。基于 HolynnChen「翻译机」0.99 修复重构。
 // @author       HolynnChen（原作者）
 // @homepageURL  https://github.com/LINKKDON/scripts
@@ -950,7 +950,7 @@ function baseTextSetter({ element, translatorName, text, rawText, rule, option, 
     spanNode.dataset[MARK] = 'processed';
     // 非替换: 译文另起一行并稍微淡化, 与原文区分; 普通内容左侧再加细线、字号略小, compact 只换行; 替换模式保持行内原样
     spanNode.style.cssText = replace ? 'white-space:pre-wrap'
-        : compact ? 'display:block;white-space:pre-wrap;margin-top:0.15em;opacity:0.78'
+        : compact ? 'display:block;white-space:pre-wrap;margin-top:0.15em;opacity:0.78' + (option.small ? ';font-size:0.7em;font-weight:normal;line-height:1.4' : '')
         : 'display:block;white-space:pre-wrap;margin-top:0.4em;padding-left:0.6em;border-left:2px solid rgba(128,128,128,0.35);opacity:0.8;font-size:0.95em';
     const fill = body => {
         spanNode.replaceChildren();
@@ -1041,7 +1041,8 @@ const outermost = items => items.filter(i =>
 function ownTextOf(el) {
     return Array.from(el.childNodes).filter(n => n.nodeType === 3).map(n => n.textContent).join('').trim();
 }
-function textBlockSelector(rootSelector, { minLen = 40, tags = 'div,p,span', allowLinks = false, inside = '', visibleOnly = false } = {}, extraSelector = '') {
+// exclude: 额外的排除条件(如 Steam 评测里的 PC 配置)
+function textBlockSelector(rootSelector, { minLen = 40, tags = 'div,p,span', allowLinks = false, inside = '', visibleOnly = false, exclude = null } = {}, extraSelector = '') {
     const extra = extraSelector ? baseSelector(extraSelector) : null;
     const skip = (allowLinks ? '' : 'a,') + '[role=button],button,label,[role=listitem],[role=dialog],[role=tooltip]';
     return () => {
@@ -1063,6 +1064,7 @@ function textBlockSelector(rootSelector, { minLen = 40, tags = 'div,p,span', all
                 // 只看 root 内部的链接/按钮; root 本身或其外层(如整张活动卡片外的 role=button)不算
                 if (blocker && blocker !== root && root.contains(blocker) && !(box && (blocker === box || blocker.contains(box)))) continue;
                 if (ownTextOf(el).length < minLen) continue;
+                if (exclude && exclude(el)) continue;
                 if (visibleOnly && !el.getClientRects().length) continue;
                 if (out.some(o => o.contains(el))) continue;
                 out.push(el);
@@ -1093,6 +1095,48 @@ function steamAboutSetter(options) {
     const head = el.firstElementChild && el.firstElementChild.tagName === 'H2' ? el.firstElementChild : null;
     if (head) head.after(span); else el.prepend(span);
     span.style.margin = '0 0 1em';
+}
+
+// Steam 评测里的「评测者的 PC 配置」(系统/CPU/显卡/内存)不翻译:
+// 配置块以「Reviewer's PC Specs:」「评测者的 PC 配置：」小标题开头, 各行带 RAM/VRAM 容量
+// 配置行必须短且以「RAM: 16 GB」这类容量结尾, 正文里顺带提到配置的评测仍要翻译
+const RE_SPECS_HEAD = /\bPC\b[^:：]{0,20}[:：]\s*$|配置\s*[:：]\s*$/i;
+const RE_SPECS_LINE = /(\bV?RAM|内存|显存)\s*[:：]\s*\d+(\.\d+)?\s*[KMGT]i?B\s*$/i;
+function isSteamSpecs(el) {
+    const t = ownTextOf(el);
+    if (t.length < 120 && RE_SPECS_LINE.test(t)) return true;
+    const head = el.parentElement && el.parentElement.firstElementChild;
+    if (!head || head === el) return false;
+    const h = (head.textContent || '').trim();
+    return h.length < 40 && RE_SPECS_HEAD.test(h);
+}
+
+// 创意工坊标题: 标题栏是固定高度, 译文另起一行时撑开标题栏, 避免和下面的内容重叠
+function workshopTitleSetter(options) {
+    baseTextSetter(options);
+    const header = options.element.closest('.workshopItemDetailsHeader');
+    if (header) { header.style.setProperty('height', 'auto'); header.style.setProperty('min-height', '44px'); }
+}
+
+// YouTube 视频标题: 切换视频时标题元素被复用, 文字变了就撤掉旧译文重新翻译
+const ytTitleText = e => { const s = e.querySelector('yt-formatted-string'); return s ? s.textContent.trim() : ''; };
+function ytTitleSelector() {
+    const out = [];
+    for (const h of document.querySelectorAll('ytd-watch-metadata #title h1')) {
+        const text = ytTitleText(h);
+        if (h.dataset[MARK] && h.dataset.translateSrc !== text) {
+            for (const n of h.querySelectorAll(':scope > .' + NODE_CLASS)) n.remove();
+            release(h);
+        }
+        if (text && !h.dataset[MARK] && !claimed.has(h)) { h.dataset.translateSrc = text; out.push(h); }
+    }
+    return out;
+}
+function ytTitleSetter(options) {
+    // 请求期间已切到别的视频: 丢弃旧译文, 由下次扫描按新标题重新翻译
+    if (ytTitleText(options.element) !== String(options.rawText || '').trim()) return;
+    for (const n of options.element.querySelectorAll(':scope > .' + NODE_CLASS)) n.remove(); // 少数重试路径下同一标题可能收到两次结果
+    baseTextSetter(options);
 }
 
 const rules = [
@@ -1126,6 +1170,7 @@ const rules = [
         name: 'youtube pc通用',
         matcher: /^https:\/\/www\.youtube\.com\/(watch|results\?)/,
         options: [
+            { name: '视频标题', selector: ytTitleSelector, textGetter: ytTitleText, textSetter: ytTitleSetter, compact: true, small: true, noReplace: true },
             { name: '评论区', selector: baseSelector('#content>#content-text'), textGetter: baseTextGetter, textSetter: expandSetter },
             { name: '视频简介', selector: baseSelector('#content>#description>.content,.ytd-text-inline-expander>.yt-core-attributed-string'), textGetter: baseTextGetter, textSetter: expandSetter },
             { name: 'CC字幕', selector: baseSelector('.ytp-caption-segment'), textGetter: baseTextGetter, textSetter: baseTextSetter, compact: true, eager: true },
@@ -1298,7 +1343,8 @@ const rules = [
             // 活动卡片整体是链接: 只取标题与摘要(div), 日期(span)和 NEWS 标签不翻译
             { name: '近期活动与公告', selector: textBlockSelector('[data-featuretarget="events-row"] a.OtherEvents_EventCtn', { minLen: 6, tags: 'div', allowLinks: true, visibleOnly: true }), textGetter: baseTextGetter, textSetter: baseTextSetter, compact: true, noReplace: true },
             // 新版评测卡片整体是 [role=button]: 只取卡片内文字, 卡片外的「显示 N 篇符合筛选条件的评测」和筛选说明不取
-            { name: '用户评测', selector: textBlockSelector('[data-featuretarget="appreviews"]', { minLen: 40, inside: '[role=button]' }, '.review_box .content'), textGetter: baseTextGetter, textSetter: baseTextSetter },
+            // 评测者的 PC 配置不翻译
+            { name: '用户评测', selector: textBlockSelector('[data-featuretarget="appreviews"]', { minLen: 40, inside: '[role=button]', exclude: isSteamSpecs }, '.review_box .content'), textGetter: baseTextGetter, textSetter: baseTextSetter },
         ],
     },
     {
@@ -1306,7 +1352,7 @@ const rules = [
         matcher: /^https:\/\/steamcommunity\.com\//,
         options: [
             { name: '用户评测', selector: baseSelector('.apphub_CardTextContent,#ReviewText'), textGetter: steamCardText, textSetter: baseTextSetter },
-            { name: '创意工坊标题', selector: baseSelector('.workshopItemTitle'), textGetter: baseTextGetter, textSetter: baseTextSetter, compact: true },
+            { name: '创意工坊标题', selector: baseSelector('.workshopItemTitle'), textGetter: baseTextGetter, textSetter: workshopTitleSetter, compact: true, small: true, noReplace: true },
             // 模组描述与指南简介都是 #highlightContent; 指南各小节是 .subSectionDesc
             { name: '创意工坊描述', selector: baseSelector('.workshopItemDescription,#highlightContent,.subSectionDesc', outermost), textGetter: baseTextGetter, textSetter: baseTextSetter },
             { name: '讨论标题', selector: baseSelector('.forum_op .topic'), textGetter: baseTextGetter, textSetter: baseTextSetter, compact: true },
@@ -1325,6 +1371,7 @@ const rules = [
         name: 'nexusmods',
         matcher: /^https:\/\/(www\.)?nexusmods\.com\//,
         options: [
+            { name: '模组标题', selector: baseSelector('#pagetitle > h1'), textGetter: baseTextGetter, textSetter: baseTextSetter, compact: true, small: true, noReplace: true },
             { name: '模组简介', selector: baseSelector('.container.tab-description > p'), textGetter: baseTextGetter, textSetter: baseTextSetter },
             { name: '模组描述', selector: baseSelector('.mod_description_container'), textGetter: baseTextGetter, textSetter: baseTextSetter },
             { name: '评论', selector: baseSelector('.comment-content-text'), textGetter: baseTextGetter, textSetter: baseTextSetter },
@@ -1424,13 +1471,6 @@ const Pending = {
     },
 };
 
-// 正在进行的翻译数量: 悬浮球据此显示转圈
-const Busy = {
-    n: 0,
-    inc() { if (this.n++ === 0) Panel.busy(true); },
-    dec() { if (this.n > 0 && --this.n === 0) Panel.busy(false); },
-};
-
 const Scanner = {
     THROTTLE: 150,
     rule: null,
@@ -1503,11 +1543,8 @@ const Scanner = {
         if (!Translator.engine || this.rule !== rule || !enabled || Translator.isDown() || current !== rawText) { release(el); return; }
         const params = { element: el, translatorName: Translator.engineName, rawText, rule, option };
         // 请求较慢时在原文后显示「翻译中」小动画; 字幕等即时内容不显示, 避免闪烁
-        // 字幕等即时内容不计入悬浮球转圈, 否则开着 CC 字幕时悬浮球会一直转
         const pending = option.eager || option.noPending ? null : Pending.show(el);
-        const track = !option.eager;
-        if (track) Busy.inc();
-        const settle = () => { Pending.hide(pending); if (track) Busy.dec(); };
+        const settle = () => Pending.hide(pending);
         // 成功/失败分开处理: 插入译文时的异常不能被当成翻译失败(否则会重复插入一段报错)
         Translator.translate(text).then(result => {
             settle(); // 先移除动画, 替换模式下才不会把它当成原文保存
@@ -1560,6 +1597,7 @@ function registerMenus() {
     GM_registerMenuCommand('重置悬浮球位置', () => {
         GM_setValue('position_top', '9px');
         GM_setValue('position_right', '9px');
+        GM_setValue('position_dock', '');
         Settings.scheduleApply();
     });
     GM_registerMenuCommand('隐藏/显示悬浮球', () => {
@@ -1639,17 +1677,15 @@ select{font:inherit;font-size:13px;color:var(--fg);background:var(--soft);border
 .ball svg{width:18px;height:18px;display:block;pointer-events:none}
 .ball::after{content:"";position:absolute;inset:-4px;border-radius:50%;border:2px solid transparent;pointer-events:none}
 .ball:hover{opacity:1;transform:scale(1.08)}
-.ball.busy,.ball[data-state=auto],.ball[data-state=down]{opacity:1}
+.ball[data-state=auto],.ball[data-state=down]{opacity:1}
 .ball[data-state=off]{background:linear-gradient(135deg,#a1a1aa,#71717a);box-shadow:0 2px 6px rgba(0,0,0,.2)}
 .ball[data-state=auto]::after{border-color:#f59e0b}
 .ball[data-state=down]::after{border-color:#ef4444}
-.ball.busy::after{border-color:rgba(37,99,235,.2);border-top-color:#2563eb;animation:spin .8s linear infinite}
-.ball[data-state=auto].busy::after{border-color:rgba(245,158,11,.25);border-top-color:#f59e0b}
-.ball[data-state=down].busy::after{border-color:rgba(239,68,68,.25);border-top-color:#ef4444}
-@keyframes spin{to{transform:rotate(360deg)}}
-@media (prefers-color-scheme:dark){.ball{box-shadow:0 2px 10px rgba(0,0,0,.5),inset 0 0 0 1px rgba(255,255,255,.15)}.ball.busy::after{border-color:rgba(91,155,255,.2);border-top-color:#5b9bff}}
-@media (prefers-reduced-motion:reduce){.ball{transition:none}.ball:hover{transform:none}.ball.busy::after{animation:none;border-color:#2563eb}
- .ball[data-state=auto].busy::after{border-color:#f59e0b}.ball[data-state=down].busy::after{border-color:#ef4444}}
+.ball[data-dock=right]{transform:translateX(50%)}
+.ball[data-dock=left]{transform:translateX(-50%)}
+.ball[data-dock]:hover,.ball.dragging{transform:none;opacity:1}
+@media (prefers-color-scheme:dark){.ball{box-shadow:0 2px 10px rgba(0,0,0,.5),inset 0 0 0 1px rgba(255,255,255,.15)}}
+@media (prefers-reduced-motion:reduce){.ball{transition:none}.ball:hover{transform:none}}
 `;
 
 // 优先用可构造样式表(不受页面 CSP 的 style-src 限制), 不支持时退回 style 元素
@@ -1849,43 +1885,78 @@ function initPanel() {
     icon.append(iconPath);
     const ball = h('div', {
         className: 'ball',
-        title: '翻译机控制面板（可拖动）',
-        style: `right:${GM_getValue('position_right', '9px')};top:${GM_getValue('position_top', '9px')};`,
+        title: '翻译机控制面板（可拖动，拖到左右边缘会自动吸附）',
     }, icon);
-    // Pointer Events 统一处理鼠标与触摸拖动
+    placeBall(ball);
+    // Pointer Events 统一处理鼠标与触摸拖动; 松手时离左右边缘不到 DOCK_GAP 就吸附并半隐藏
+    const DOCK_GAP = 40;
     let drag = null;
     ball.addEventListener('pointerdown', e => {
         e.stopPropagation();
-        const r = ball.getBoundingClientRect();
-        drag = { x: e.clientX, y: e.clientY, dx: r.right - e.clientX, dy: e.clientY - r.top, moved: false };
+        // 按未位移的位置计算起点: 吸附时的 translateX(±50%) 和悬停放大都不计入(触屏没有悬停, 位移仍在)
+        const vw = viewport().w, size = ball.offsetWidth || 32;
+        const right = ball.dataset.dock === 'left' ? size : ball.dataset.dock === 'right' ? vw : vw - (parseFloat(ball.style.right) || 0);
+        drag = { x: e.clientX, y: e.clientY, dx: right - e.clientX, dy: e.clientY - (parseFloat(ball.style.top) || 0), moved: false };
         ball.setPointerCapture(e.pointerId);
     });
     ball.addEventListener('pointermove', e => {
         if (!drag) return;
         if (!drag.moved && Math.hypot(e.clientX - drag.x, e.clientY - drag.y) < 4) return;
-        drag.moved = true;
-        ball.style.right = Math.max(window.innerWidth - e.clientX - drag.dx, 0) + 'px';
-        ball.style.top = Math.max(e.clientY - drag.dy, 0) + 'px';
+        if (!drag.moved) {
+            drag.moved = true;
+            delete ball.dataset.dock; // 拖动时先从边缘滑出
+            ball.classList.add('dragging');
+            ball.style.left = 'auto';
+        }
+        const size = ball.offsetWidth || 32, { w: vw, h: vh } = viewport();
+        ball.style.right = Math.min(Math.max(vw - e.clientX - drag.dx, 0), Math.max(vw - size, 0)) + 'px';
+        ball.style.top = Math.min(Math.max(e.clientY - drag.dy, 0), Math.max(vh - size, 0)) + 'px';
     });
     ball.addEventListener('pointerup', e => {
         if (!drag) return;
         e.stopPropagation();
         const moved = drag.moved;
         drag = null;
+        ball.classList.remove('dragging');
         if (moved) {
+            const r = ball.getBoundingClientRect();
+            const dock = r.left < DOCK_GAP ? 'left' : viewport().w - r.right < DOCK_GAP ? 'right' : '';
+            GM_setValue('position_dock', dock);
             GM_setValue('position_right', ball.style.right);
             GM_setValue('position_top', ball.style.top);
+            placeBall(ball);
         } else {
             open();
         }
     });
-    ball.addEventListener('pointercancel', () => { drag = null; });
+    ball.addEventListener('pointercancel', () => { drag = null; ball.classList.remove('dragging'); placeBall(ball); });
 
     shadow.append(mask, ball);
     Object.assign(Panel, { ball, mask, status, statusText, repaint: () => painters.forEach(p => p()) });
     document.addEventListener('fullscreenchange', () => Panel.sync());
-    if (Busy.n) Panel.busy(true); // 悬浮球创建时已有翻译在进行
+    let resizeTimer = null; // 窗口缩小后把悬浮球拉回可视范围
+    window.addEventListener('resize', () => { clearTimeout(resizeTimer); resizeTimer = setTimeout(() => placeBall(ball), 200); });
     Panel.sync();
+}
+
+// 视口尺寸(不含滚动条, fixed 定位从滚动条内侧算起); 没有 DOCTYPE 的怪异模式页面(如 Hacker News)要从 body 取
+function viewport() {
+    const el = document.compatMode === 'CSS1Compat' || !document.body ? document.documentElement : document.body;
+    return { w: el.clientWidth || window.innerWidth, h: el.clientHeight || window.innerHeight };
+}
+
+// 悬浮球位置: 吸附在左/右边缘时半隐藏(鼠标移上去滑出), 否则按保存的 right/top 放置
+function placeBall(ball) {
+    const dock = GM_getValue('position_dock', '');
+    const size = ball.offsetWidth || 32;
+    const { w: vw, h: vh } = viewport();
+    const top = parseFloat(GM_getValue('position_top', '9px')) || 0;
+    ball.style.top = Math.min(Math.max(top, 0), Math.max(vh - size, 0)) + 'px';
+    // 窗口变窄或换到小屏设备时, 保存的位置也限制在可视范围内
+    const right = Math.min(Math.max(parseFloat(GM_getValue('position_right', '9px')) || 0, 0), Math.max(vw - size, 0));
+    if (dock === 'left' || dock === 'right') ball.dataset.dock = dock; else delete ball.dataset.dock;
+    ball.style.left = dock === 'left' ? '0px' : 'auto';
+    ball.style.right = dock === 'left' ? 'auto' : dock === 'right' ? '0px' : right + 'px';
 }
 
 // 悬浮球与面板状态: 位置/显示、当前引擎、冷却提示(红框=暂停中, 橙框=已自动切换到备用引擎)
@@ -1894,15 +1965,6 @@ const Panel = {
     mask: null,
     status: null,
     statusText: null,
-    busyTimer: null,
-    // 有翻译在进行时悬浮球外圈转动: 超过 300ms 才开始转(命中缓存不转), 结束后稍等再停, 避免连续请求时闪烁
-    busy(on) {
-        if (!IS_TOP || !this.ball) return;
-        clearTimeout(this.busyTimer);
-        const ball = this.ball;
-        this.busyTimer = on ? setTimeout(() => ball.classList.add('busy'), 300)
-            : setTimeout(() => ball.classList.remove('busy'), 400);
-    },
     // withPosition: 只在设置变更时同步位置, 避免拖动途中被状态刷新拉回原位
     sync(withPosition = false) {
         if (!IS_TOP || !this.ball) return;
@@ -1910,8 +1972,7 @@ const Panel = {
         this.ball.style.display = !show || (CFG.fullscrenn_hidden && document.fullscreenElement) ? 'none' : 'flex';
         if (!show) this.mask.style.display = 'none';
         if (withPosition) {
-            this.ball.style.right = GM_getValue('position_right', '9px');
-            this.ball.style.top = GM_getValue('position_top', '9px');
+            placeBall(this.ball);
         }
         const T = Translator;
         const down = T.isDown();
@@ -1925,7 +1986,7 @@ const Panel = {
             : auto ? `当前引擎：${T.engineName}（「${T.preferred}」不可用，已自动切换）`
             : `当前引擎：${T.engineName}${siteEngine ? '（本站单独设置）' : ''}`;
         this.ball.dataset.state = !T.preferred ? 'off' : down ? 'down' : auto ? 'auto' : 'ok'; // 外圈颜色: 橙=已自动切换, 红=暂停
-        this.ball.title = '翻译机控制面板（可拖动）\n' + msg;
+        this.ball.title = '翻译机控制面板（可拖动，拖到左右边缘会自动吸附）\n' + msg;
         if (this.status) {
             this.status.dataset.state = !T.preferred ? 'off' : down ? 'down' : auto ? 'auto' : 'ok';
             this.statusText.textContent = msg;
@@ -1940,7 +2001,7 @@ const Settings = {
         if (typeof GM_addValueChangeListener !== 'function') return; // 不支持监听时, 面板和菜单仍会直接调用 scheduleApply
         // 网站级键全部监听: 其他标签页改了网站设置时, 本页面板的三态按钮也能同步刷新
         const siteKeys = ['translate_choice', ...Object.keys(BASE_OPTIONS).filter(k => BASE_OPTIONS[k].site)];
-        const keys = [...Object.keys(BASE_OPTIONS), 'translate_choice', 'show_translate_ball', 'position_top', 'position_right', ...rules.map(r => 'enable_rule:' + r.name),
+        const keys = [...Object.keys(BASE_OPTIONS), 'translate_choice', 'show_translate_ball', 'position_top', 'position_right', 'position_dock', ...rules.map(r => 'enable_rule:' + r.name),
             ...[...new Set(rules.map(siteOf))].flatMap(s => siteKeys.map(k => `site_setting:${k}:${s}`))];
         for (const key of keys) GM_addValueChangeListener(key, () => this.scheduleApply());
     },
