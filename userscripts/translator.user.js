@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         翻译机（修复版）
 // @namespace    http://tampermonkey.net/
-// @version      1.3.0
+// @version      1.3.1
 // @description  将常用社交网站的内容翻译为中文，直接请求翻译服务，不经过中间服务器。基于 HolynnChen「翻译机」0.99 修复重构。
 // @author       HolynnChen（原作者）
 // @homepageURL  https://github.com/LINKKDON/scripts
@@ -1813,7 +1813,9 @@ const Panel = {
         const down = T.isDown();
         const auto = !!(T.preferred && T.engineName && T.engineName !== T.preferred);
         const rule = Scanner.rule || GetActiveRule();
-        const siteEngine = rule ? GM_getValue(siteKey('translate_choice', rule), '') : '';
+        const savedSite = rule ? GM_getValue(siteKey('translate_choice', rule), '') : '';
+        // 网站引擎存的是已移除的引擎名时实际会回退到全局引擎, 状态里不能再显示「本站单独设置」
+        const siteEngine = savedSite && (savedSite === OFF_ENGINE || ENGINES[savedSite]) ? savedSite : '';
         const msg = !T.preferred ? (siteEngine === OFF_ENGINE ? '本站已关闭翻译' : '翻译已关闭')
             : down ? (T.downErr && T.downErr.message) || '翻译暂停中'
             : auto ? `当前引擎：${T.engineName}（「${T.preferred}」不可用，已自动切换）`
