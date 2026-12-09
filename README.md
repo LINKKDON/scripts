@@ -82,8 +82,7 @@ https://raw.githubusercontent.com/LINKKDON/scripts/main/userscripts/translator.u
 ### 支持的网站
 
 - 社交：X（Twitter）、Facebook、Instagram、Threads、TikTok、Bluesky、Quora、5ch、Discord、Telegram Web。
-- 视频与直播：YouTube（视频标题，首页/搜索/频道/观看页右侧推荐的列表标题，评论、双语 CC 字幕、直播聊天）、Twitch 聊天。
-- YouTube 双语字幕：打开 CC 后，脚本读取播放器加载的整条字幕，按句子重新切分（自动生成的字幕按停顿和长度断句），自己绘制「译文 + 原文」两行字幕并隐藏 YouTube 原字幕。当前这句优先翻译，后面的句子在后台逐批预翻译，拖动进度条后从新位置继续。控制栏出现时字幕自动上移。在控制面板「当前网站 → CC字幕 → 字幕设置」里可选样式（醒目的黄字描边 / 仿 YouTube 黑底白字）、译文位置（上方/下方）和字号。字幕本身已是中文（包括用了 YouTube 自动翻译）或读取失败时，保留 YouTube 原字幕不做改动；如果一直没有出现双语字幕，把 CC 关掉再打开一次。
+- 视频与直播：YouTube（视频标题，首页/搜索/频道/观看页右侧推荐的列表标题，评论、直播聊天）、Twitch 聊天。
 - 社区：Reddit（新版与 old.reddit）、Hacker News、GitHub（Issue/PR/Discussion 标题与正文、评论、README）。
 - 游戏：Steam 商店（简介、关于此游戏、近期活动与公告、用户评测）、Steam 社区（评测、创意工坊标题/浏览页列表标题/描述/留言、讨论帖）、Nexus Mods（模组标题/列表标题/简介/描述/评论、论坛帖子）。Steam「关于此游戏」整段作为一块翻译，译文放在标题下方，不再逐行拆分；评测里的「评测者的 PC 配置」不翻译。
 - 列表里的标题译文显示在标题下方（较小字号，自动换行，最多 3 行，超出部分省略，悬停看完整译文），不会撑乱卡片；卡片被网站复用成别的内容时会自动换成新标题的译文。
@@ -106,7 +105,7 @@ https://raw.githubusercontent.com/LINKKDON/scripts/main/userscripts/translator.u
 - 紧凑译文样式：译文显示在原文下方，字色稍淡、字号略小，左侧细竖线标识，引擎名显示为英文小标签（Bing、Google、Youdao、Caiyun、DeepL、Azure、Google Cloud），不再有分隔线和空行；替换模式下直接行内替换原文。
 - 翻译中提示：请求超过 0.3 秒时，原文末尾显示三个跳动的小圆点，译文出来后自动消失；命中缓存时不显示。系统开启「减少动态效果」时不播放动画。
 - 中文识别：中文里夹带的英文单词、代码、命令（如 `npm install`、`TypeScript`）按单词计算，不会再把这类中文内容（GitHub 上很常见）当成外文翻译。
-- 懒翻译：内容滚动到可视区附近才请求翻译，长页面不会一次性发出大量请求；可在控制面板关闭。CC 字幕始终立即翻译。
+- 懒翻译：内容滚动到可视区附近才请求翻译，长页面不会一次性发出大量请求；可在控制面板关闭。
 - 设置即时生效：切换引擎、开关网站/选项、修改显示方式后无需刷新页面，多个标签页同步。
 - 引擎故障时自动暂停一段时间并静默重试，不会在页面上刷满报错；控制面板的「重试失败项」可立即重新翻译报错内容。
 
@@ -120,4 +119,5 @@ https://raw.githubusercontent.com/LINKKDON/scripts/main/userscripts/translator.u
 
 - 和原版「翻译机」同时启用会重复翻译，装好后请停用原版。
 - 翻译缓存存在当前标签页的 `sessionStorage` 里，关闭标签页即清空。
+- 不翻译 YouTube CC 字幕（v1.9.0 起移除）。脚本无法稳定读取完整字幕轨，效果不可靠；需要双语字幕请使用专门的扩展（如沉浸式翻译、Language Reactor），只需要中文字幕可用 YouTube 自带的「字幕 → 自动翻译 → 中文」。
 - 直播聊天（YouTube、Twitch）消息量大时可能触发免费接口限流，进入暂停；不需要时可在控制面板关掉对应选项。

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         翻译机（修复版）
 // @namespace    http://tampermonkey.net/
-// @version      1.8.0
+// @version      1.9.0
 // @description  将常用社交网站的内容翻译为中文，直接请求翻译服务，不经过中间服务器。基于 HolynnChen「翻译机」0.99 修复重构。
 // @author       HolynnChen（原作者）
 // @homepageURL  https://github.com/LINKKDON/scripts
@@ -39,7 +39,6 @@
 // @connect      api.deepl.com
 // @connect      api.cognitive.microsofttranslator.com
 // @connect      translation.googleapis.com
-// @connect      www.youtube.com
 // @grant        GM_xmlhttpRequest
 // @grant        GM_setValue
 // @grant        GM_getValue
@@ -660,30 +659,22 @@ const Translator = {
         this.engine = ENGINES[name] || null;
         if (changed) this.emit();
     },
-    // opts.urgent: 插到队首(当前字幕句); opts.noStore: 结果不写入持久缓存(字幕句子量大, 会挤掉页面内容的缓存)
-    async translate(text, opts = {}) {
+    async translate(text) {
         if (!this.engine) throw new TranslateError('未选择翻译引擎', { fatal: true });
         const chunks = splitText(text, this.engine.maxChars || 1000);
-        const results = await Promise.all(chunks.map(c => (c.trim() ? this.translateUnit(c, opts) : Promise.resolve({ text: c, engine: null }))));
+        const results = await Promise.all(chunks.map(c => (c.trim() ? this.translateUnit(c) : Promise.resolve({ text: c, engine: null }))));
         const engine = [...new Set(results.map(r => r.engine).filter(Boolean))].join(' + ') || this.engineName;
         const texts = results.map(r => r.text);
         return { text: chunks.length === 1 ? texts[0] : joinChunks(chunks, texts), engine };
     },
-    translateUnit(text, opts = {}) {
+    translateUnit(text) {
         const key = Cache.key(this.engineName, text);
         const cached = Cache.get(key);
         if (cached != null) return Promise.resolve({ text: cached, engine: this.engineName });
         // 进行中的请求按原文去重(与引擎无关): 自动切换后同一原文不会重复请求
-        if (this.inflight.has(text)) {
-            if (opts.urgent) { // 已在排队的普通请求提到队首
-                const i = this.queue.findIndex(q => q.text === text);
-                if (i > 0) this.queue.unshift(...this.queue.splice(i, 1));
-            }
-            return this.inflight.get(text);
-        }
+        if (this.inflight.has(text)) return this.inflight.get(text);
         const promise = new Promise((resolve, reject) => {
-            const item = { text, resolve, reject, noStore: !!opts.noStore }; // 缓存在完成时按实际引擎写入
-            if (opts.urgent) this.queue.unshift(item); else this.queue.push(item);
+            this.queue.push({ text, resolve, reject }); // 缓存在完成时按实际引擎写入
             this.schedule();
         }).finally(() => this.inflight.delete(text));
         this.inflight.set(text, promise);
@@ -740,7 +731,7 @@ const Translator = {
                 }
                 batch.forEach((item, i) => {
                     const value = String(results[i] == null ? '' : results[i]);
-                    if (value.trim() && !item.noStore) Cache.set(Cache.key(name, item.text), value);
+                    if (value.trim()) Cache.set(Cache.key(name, item.text), value);
                     item.resolve({ text: value, engine: name });
                 });
                 return;
@@ -954,7 +945,7 @@ function retryElement(element, spanNode) {
 function baseTextSetter({ element, translatorName, text, rawText, rule, option, error }) {
     const replace = !error && !option.noReplace && optionSetting('replace_translate', rule, option); // 链接类标题不做替换, 否则链接失效
     const showInfo = optionSetting('show_info', rule, option);
-    const compact = !!option.compact; // 聊天/标题/字幕: 译文紧跟原文
+    const compact = !!option.compact; // 聊天/标题: 译文紧跟原文
     const spanNode = document.createElement('span');
     spanNode.className = NODE_CLASS;
     spanNode.dataset[MARK] = 'processed';
@@ -1234,357 +1225,6 @@ function ytListPlace(el, span) {
     host.after(span);
 }
 
-// YouTube 双语字幕: 不改动 YouTube 的字幕框(它按行滚动显示, 一句话被拆成几段, 译文总是对不上)。
-// 读取播放器刚请求过的整条字幕轨(带校验参数的原 URL), 按句子重新切分, 自己画一层双语字幕跟随播放进度并隐藏原字幕;
-// 当前句优先翻译, 往后的句子在后台逐批预翻译。拿不到字幕轨时什么都不改, 原字幕照常显示
-const SUB_SETTINGS = [
-    { key: 'yt_sub_style', label: '字幕样式', def: 'custom', choices: [['custom', '醒目（译文黄字描边）'], ['native', '仿 YouTube（黑底白字）']] },
-    { key: 'yt_sub_pos', label: '译文位置', def: 'above', choices: [['above', '原文上方'], ['below', '原文下方']] },
-    { key: 'yt_sub_size', label: '译文字号', def: 'm', choices: [['s', '小'], ['m', '中'], ['l', '大']] },
-];
-const SUB_SCALE = { s: 0.85, m: 1, l: 1.2 }; // 相对原文字号
-// 下拉选项的取值, 存储里是无效值时用默认值
-const choiceOf = spec => { const v = GM_getValue(spec.key, spec.def); return spec.choices.some(([c]) => c === v) ? v : spec.def; };
-const subSetting = key => choiceOf(SUB_SETTINGS.find(s => s.key === key));
-const SUB_OUTLINE = '0 0 2px #000,0 0 3px #000,1px 1px 2px #000,-1px -1px 2px #000,1px -1px 2px #000,-1px 1px 2px #000';
-const SUB_END = /[.!?。！？…♪"”')\]]$/;
-const subClean = s => String(s || '').replace(/\s+/g, ' ').trim();
-
-// 人工字幕: 每个事件是一条字幕; 没以句末标点结束、且紧接着下一条的合成一句(最多 3 条、160 字)
-function cueUnits(events) {
-    const cues = [];
-    for (const e of events) {
-        const text = subClean(e.segs.map(s => s.utf8 || '').join(''));
-        const start = e.tStartMs || 0;
-        if (text) cues.push({ start, end: start + (e.dDurationMs || 0), text });
-    }
-    cues.sort((a, b) => a.start - b.start);
-    // 缺少时长的字幕: 显示到下一条开始, 最长 2 秒
-    cues.forEach((c, i) => { if (c.end <= c.start) c.end = Math.min(cues[i + 1] ? cues[i + 1].start : Infinity, c.start + 2000); if (c.end <= c.start) c.end = c.start + 2000; });
-    const units = [];
-    let cur = null, n = 0;
-    for (const c of cues) {
-        if (cur && c.text === cur.text && c.start <= cur.end + 200) { cur.end = Math.max(cur.end, c.end); continue; } // 重复的同一条
-        if (cur && !SUB_END.test(cur.text) && c.start - cur.end < 600 && n < 3 && cur.text.length + c.text.length < 160) {
-            cur.text += ' ' + c.text;
-            cur.end = Math.max(cur.end, c.end);
-            n++;
-        } else {
-            cur = { start: c.start, end: c.end, text: c.text };
-            n = 1;
-            units.push(cur);
-        }
-    }
-    return units;
-}
-// 自动生成字幕: 每个词带时间, 按停顿(>0.9s)、句末标点或长度(14 词 / 90 字)切句;
-// 词与词之间: 字幕里自带空格就用它(英文除每个事件的第一个词外都带前导空格); 没有时, 中日韩文字之间不加, 其他补一个空格
-function asrUnits(events) {
-    const words = [];
-    for (const e of events) {
-        const base = e.tStartMs || 0;
-        for (const s of e.segs) {
-            const raw = String(s.utf8 || '').replace(/\s+/g, ' ');
-            const text = raw.trim();
-            const t = base + (s.tOffsetMs || 0);
-            const prev = words[words.length - 1];
-            if (text && !(prev && prev.t === t && prev.text === text)) words.push({ t, text, raw });
-        }
-    }
-    words.sort((a, b) => a.t - b.t);
-    const units = [];
-    let cur = null;
-    for (const w of words) {
-        if (cur && (w.t - cur.last > 900 || cur.count >= 14 || cur.text.length >= 90 || (cur.count >= 3 && SUB_END.test(cur.text)))) cur = null;
-        if (!cur) { cur = { start: w.t, text: w.text, count: 1, last: w.t }; units.push(cur); }
-        else {
-            const glue = /^\s/.test(w.raw) || (SUB_CJK.test(cur.text.slice(-1)) && SUB_CJK.test(w.text[0])) ? '' : ' ';
-            cur.text = subClean(cur.text + glue + w.raw);
-            cur.count++;
-            cur.last = w.t;
-        }
-    }
-    // 显示到下一句开始, 最后一个词之后最多再停 2 秒
-    return units.map((u, i) => {
-        const next = units[i + 1];
-        const end = Math.min(next ? next.start : Infinity, u.last + 2000);
-        return { start: u.start, end: Math.max(end, u.start + 800), text: u.text };
-    });
-}
-// json3 字幕轨 → 句子 [{ start, end, text }](毫秒, 按开始时间排序)
-function buildSubUnits(json) {
-    const events = ((json && json.events) || []).filter(e => e && e.segs && e.segs.length);
-    const wordTimed = events.some(e => e.segs.some(s => s.tOffsetMs != null));
-    return wordTimed ? asrUnits(events) : cueUnits(events);
-}
-// 最后一个开始时间 <= t 的句子下标, 没有时返回 -1
-function subIndexAt(units, t) {
-    let lo = 0, hi = units.length - 1, ans = -1;
-    while (lo <= hi) {
-        const mid = (lo + hi) >> 1;
-        if (units[mid].start <= t) { ans = mid; lo = mid + 1; } else hi = mid - 1;
-    }
-    return ans;
-}
-async function subFetch(url) {
-    try {
-        const res = await fetch(url, { credentials: 'include' });
-        if (res.ok) { const text = await res.text(); if (text.trim()) return text; }
-    } catch (e) { /* 退回 GM_xmlhttpRequest */ }
-    const res = await request({ method: 'GET', url });
-    return res.responseText || '';
-}
-// 用于比对字幕轨是否就是当前选中的那条: 只保留字母和数字
-const subNorm = s => String(s || '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
-// 含长音符「ー」、全角标点(Script_Extensions 包含它们)
-const SUB_CJK = /[\p{scx=Han}\p{scx=Hira}\p{scx=Kana}\p{scx=Hang}\u3000-\u303f\uff00-\uffef]/u;
-// 原字幕与候选句的重合率: 中日韩按相邻两字比对(词之间没有空格), 其他语言按词比对; 原字幕太短时返回 null
-function subOverlap(native, candidates) {
-    const a = subNorm(native), b = subNorm(candidates);
-    if (SUB_CJK.test(a)) {
-        const x = a.replace(/ /g, ''), y = b.replace(/ /g, '');
-        const grams = [];
-        for (let i = 0; i + 1 < x.length; i++) grams.push(x.slice(i, i + 2));
-        if (grams.length < 2) return null;
-        return grams.filter(g => y.includes(g)).length / grams.length;
-    }
-    const words = a.split(' ').filter(w => w.length > 1);
-    if (words.length < 2) return null;
-    const near = ' ' + b + ' ';
-    return words.filter(w => near.includes(' ' + w + ' ')).length / words.length;
-}
-const SUB_AHEAD = 300000; // 只预翻译当前位置往后 5 分钟
-// 控制栏显示时(暂停、鼠标移入)字幕上移, 不被进度条挡住
-const SUB_CSS = `
-.tm-trans-sub{position:absolute;left:4%;right:4%;bottom:5%;z-index:40;text-align:center;pointer-events:none;line-height:1.3;transition:bottom .2s ease}
-.html5-video-player:not(.ytp-autohide) .tm-trans-sub{bottom:64px}
-.html5-video-player.ytp-fullscreen:not(.ytp-autohide) .tm-trans-sub{bottom:92px}
-.tm-trans-sub .tm-l{display:block;margin:0.12em 0;white-space:normal;overflow-wrap:anywhere}
-.html5-video-player.tm-trans-subs-on .ytp-caption-window-container{display:none!important}
-`;
-
-const YtSubs = {
-    urls: new Map(), // 视频 id → 播放器最近请求的字幕轨 URL(切换字幕语言时会更新)
-    vid: '', url: '', units: null, gen: 0, loading: false, badSince: 0,
-    layer: null, key: '', ns: null, timer: null, scanAt: 0, inited: false, style: null,
-    init() {
-        if (this.inited) return;
-        this.inited = true;
-        try {
-            // 观察者不受资源计时缓冲区上限影响; buffered 拿到脚本启动前已发生的请求
-            const po = new PerformanceObserver(list => { for (const e of list.getEntries()) this.capture(e.name); });
-            po.observe({ type: 'resource', buffered: true });
-        } catch (e) { /* 不支持时靠 scanEntries 查找 */ }
-        this.tick();
-    },
-    capture(name) {
-        if (!/\/api\/timedtext\?/.test(name || '')) return;
-        try {
-            const u = new URL(name, location.href);
-            const v = u.searchParams.get('v');
-            if (!v) return;
-            this.urls.delete(v);
-            this.urls.set(v, u.href);
-            while (this.urls.size > 30) this.urls.delete(this.urls.keys().next().value);
-        } catch (e) { /* 忽略 */ }
-    },
-    scanEntries() {
-        if (Date.now() - this.scanAt < 1000) return;
-        this.scanAt = Date.now();
-        try { for (const e of performance.getEntriesByType('resource')) this.capture(e.name); } catch (e) { /* 忽略 */ }
-    },
-    enabled() {
-        const rule = Scanner.rule;
-        return !!(rule && rule.ytSubs && location.pathname === '/watch' && Translator.engine
-            && GM_getValue(`enable_option:${rule.name}-CC字幕`, true));
-    },
-    tick() {
-        clearTimeout(this.timer);
-        let delay = 500;
-        try { delay = this.update(); } catch (e) { console.warn('[翻译机] 双语字幕出错', e); }
-        this.timer = setTimeout(() => this.tick(), delay);
-    },
-    // 需要显示双语字幕的条件: 观看页、已开 CC、不在广告中、功能和翻译都开着
-    active(player) {
-        return !!(player && player.querySelector('video') && player.querySelector('.ytp-subtitles-button[aria-pressed="true"]')
-            && !player.classList.contains('ad-showing') && this.enabled());
-    },
-    update() {
-        const player = document.getElementById('movie_player');
-        const video = player && player.querySelector('video');
-        if (!this.active(player)) {
-            if (this.units && !this.units.length && !this.loading) { this.units = null; this.url = ''; } // 读取失败过: 重新打开字幕时再试一次
-            this.hide(player);
-            return 500;
-        }
-        const vid = new URLSearchParams(location.search).get('v') || '';
-        if (vid !== this.vid) this.reset(vid);
-        if (!this.urls.has(vid)) this.scanEntries();
-        const url = this.urls.get(vid);
-        if (url && url !== this.url && !this.loading) this.load(url);
-        if (!this.units || !this.units.length) { this.hide(player); return 300; }
-        this.render(player, video);
-        return video.paused ? 250 : 100;
-    },
-    reset(vid) {
-        this.vid = vid;
-        this.url = '';
-        this.units = null;
-        this.loading = false;
-        this.key = '';
-        this.badSince = 0;
-        this.gen++;
-    },
-    async load(url) {
-        const gen = ++this.gen;
-        this.url = url;
-        this.units = null; // 加载期间显示原字幕, 不继续显示上一种语言
-        this.loading = true;
-        this.badSince = 0;
-        try {
-            const u = new URL(url);
-            u.searchParams.set('fmt', 'json3');
-            const text = await subFetch(u.href);
-            if (gen !== this.gen) return;
-            const units = buildSubUnits(JSON.parse(text));
-            for (const x of units) x.skip = shouldSkip(x.text, Scanner.rule);
-            const foreign = units.filter(x => !x.skip).length;
-            if (!foreign || foreign < units.length * 0.4) {
-                this.units = [];
-                console.log('[翻译机] 双语字幕: 字幕已是中文或为空，保留原字幕');
-                return;
-            }
-            this.units = units;
-            this.key = '';
-            console.log(`[翻译机] 双语字幕: 已读取整条字幕 ${units.length} 句，开始预翻译`);
-            this.prefetch(gen);
-        } catch (err) {
-            if (gen !== this.gen) return;
-            this.units = [];
-            console.warn('[翻译机] 双语字幕: 读取字幕轨失败，保留原字幕', err);
-        } finally {
-            if (gen === this.gen) this.loading = false;
-        }
-    },
-    wants(u) { return !u.skip && !u.state && !(u.failAt && Date.now() - u.failAt < 15000); },
-    translateUnit(u, urgent = false) {
-        if (u.state === 'pending') {
-            // 已被预翻译按普通优先级排进队列: 再以 urgent 请求一次, 借请求去重把它提到队首
-            if (urgent && Translator.engine) Translator.translateUnit(u.text, { urgent: true, noStore: true }).catch(() => {});
-            return u.promise;
-        }
-        if (!this.wants(u)) return Promise.resolve();
-        u.state = 'pending';
-        // 译文保存在句子对象上, 不写持久缓存; 当前句插到翻译队列最前面
-        u.promise = Translator.translate(u.text, { urgent, noStore: true }).then(r => { u.zh = r.text; u.state = 'done'; }, () => { u.state = null; u.failAt = Date.now(); });
-        return u.promise;
-    },
-    // 从当前播放位置往后逐批预翻译(每批 5 句, 翻完一批再下一批, 不占满并发), 只翻往后 5 分钟;
-    // 离当前越远间隔越长, 免费接口不容易被限流; 暂停或切到后台时停下; 拖动进度条后从新位置继续
-    async prefetch(gen) {
-        const units = this.units;
-        while (gen === this.gen && units === this.units) {
-            const player = document.getElementById('movie_player');
-            const video = player && player.querySelector('video');
-            if (!this.active(player) || video.paused || document.hidden || Translator.isDown()) { await sleep(2000); continue; }
-            const now = video.currentTime * 1000;
-            const batch = [];
-            for (let i = Math.max(0, subIndexAt(units, now)); i < units.length && batch.length < 5 && units[i].start - now < SUB_AHEAD; i++) {
-                if (this.wants(units[i])) batch.push(units[i]);
-            }
-            if (!batch.length) { await sleep(1000); continue; }
-            const ahead = batch[0].start - now;
-            await Promise.all(batch.map(u => this.translateUnit(u)));
-            await sleep(ahead > 120000 ? 2000 : ahead > 30000 ? 600 : 100);
-        }
-    },
-    // 自绘字幕与 YouTube 当前(已隐藏)字幕对不上超过 3 秒: 说明拿到的不是当前选中的字幕轨, 放弃接管, 恢复原字幕
-    checkTrack(player, i) {
-        const native = Array.from(player.querySelectorAll('.ytp-caption-segment')).map(s => s.textContent).join(' ');
-        const hit = subOverlap(native, this.units.slice(Math.max(0, i - 3), i + 4).map(u => u.text).join(' '));
-        if (hit === null || hit >= 0.5) { this.badSince = 0; return false; } // 原字幕太短(无字幕间隙)不判断, 也不累计
-        if (!this.badSince) { this.badSince = Date.now(); return false; }
-        if (Date.now() - this.badSince < 3000) return false;
-        console.warn('[翻译机] 双语字幕: 读取到的字幕和当前显示的对不上，已恢复原字幕；切换字幕语言或重新打开 CC 后会重试');
-        this.units = [];
-        this.loading = false;
-        this.gen++; // 停掉这条字幕轨的预翻译
-        this.hide(player);
-        return true;
-    },
-    render(player, video) {
-        const units = this.units;
-        const t = video.currentTime * 1000;
-        const i = subIndexAt(units, t);
-        if (this.checkTrack(player, i)) return;
-        // 同时显示的字幕(两人同时说话、画面文字说明)最多 3 条, 按开始时间从上到下
-        const active = [];
-        for (let k = Math.max(0, i - 2); k <= i; k++) if (units[k].start <= t && t < units[k].end) active.push(units[k]);
-        for (const u of active) this.translateUnit(u, true); // 当前句优先: 拖动进度条后不用等预翻译排到它
-        const layer = this.ensureLayer(player);
-        player.classList.add('tm-trans-subs-on');
-        const h = player.clientHeight;
-        // 原字幕虽被隐藏, YouTube 仍按用户的字幕设置给它写内联样式: 字号、字体、颜色从这里取
-        const seg = player.querySelector('.ytp-caption-segment');
-        if (seg && seg.style.fontSize) this.ns = { h, size: parseFloat(seg.style.fontSize), font: seg.style.fontFamily, color: seg.style.color, bg: seg.style.background };
-        const ns = this.ns && this.ns.h === h ? this.ns : null;
-        const base = (ns && ns.size) || Math.max(14, Math.min(42, h * 0.045));
-        const key = active.length ? [active.map(u => u.start + (u.zh ? '+' : '')).join(','), Math.round(base), ...SUB_SETTINGS.map(choiceOf)].join('|') : '';
-        if (key === this.key) return;
-        this.key = key;
-        layer.replaceChildren();
-        if (!active.length) return;
-        const font = (ns && ns.font) || '"YouTube Noto",Roboto,Arial,Helvetica,sans-serif';
-        const native = subSetting('yt_sub_style') === 'native';
-        const line = (text, size, tr) => {
-            const div = document.createElement('div');
-            div.className = 'tm-l';
-            const span = document.createElement('span');
-            span.textContent = text;
-            span.style.fontSize = size.toFixed(1) + 'px';
-            span.style.fontFamily = font;
-            if (native) {
-                span.style.color = (ns && ns.color) || '#fff';
-                span.style.background = (ns && ns.bg) || 'rgba(8,8,8,0.75)';
-                span.style.padding = '0 0.3em';
-                span.style.boxDecorationBreak = 'clone';
-                span.style.webkitBoxDecorationBreak = 'clone';
-            } else {
-                span.style.color = tr ? '#ffd400' : '#fff';
-                if (tr) span.style.fontWeight = '600';
-                span.style.textShadow = SUB_OUTLINE;
-            }
-            div.append(span);
-            return div;
-        };
-        for (const u of active) {
-            const lines = [line(u.text, base, false)];
-            if (u.zh) {
-                const tr = line(u.zh, base * SUB_SCALE[subSetting('yt_sub_size')], true);
-                if (subSetting('yt_sub_pos') === 'below') lines.push(tr); else lines.unshift(tr);
-            }
-            layer.append(...lines);
-        }
-    },
-    ensureLayer(player) {
-        // 用 style 元素而不是 adoptedStyleSheets: 页面整体重设样式表数组时不会被一起移除; 被移除了就重新加
-        if (!this.style) { this.style = document.createElement('style'); this.style.textContent = SUB_CSS; }
-        if (!this.style.isConnected) (document.head || document.documentElement).append(this.style);
-        if (!this.layer) {
-            this.layer = document.createElement('div');
-            this.layer.className = NODE_CLASS + ' tm-trans-sub';
-            this.layer.dataset[MARK] = 'processed';
-        }
-        if (this.layer.parentElement !== player) player.append(this.layer);
-        return this.layer;
-    },
-    hide(player) {
-        if (player) player.classList.remove('tm-trans-subs-on');
-        if (this.layer && this.layer.firstChild) this.layer.replaceChildren();
-        this.key = '';
-    },
-    restyle() { this.key = ''; }, // 设置变更: 下一帧按新样式重画
-};
 // 创意工坊浏览页(新版, 类名混淆): 标题是放在单行省略容器里的物品链接, 译文放在该容器之后(容器固定一行高并裁剪);
 // 旧版 .workshopItemTitle 由「创意工坊标题」处理
 const workshopListFilter = el => /\/workshop/.test(location.pathname) && !el.querySelector('img,.workshopItemTitle')
@@ -1627,14 +1267,12 @@ const rules = [
     {
         // 首页、频道、订阅、搜索与观看页都用这条规则(列表标题到处都有); 社区帖子见上一条
         name: 'youtube pc通用',
-        ytSubs: true, // 双语字幕(YtSubs)只在这条规则下工作
         matcher: /^https:\/\/www\.youtube\.com\/(?!embed\/)/, // 其他网站嵌入的播放器不处理
         options: [
             { name: '视频标题', selector: ytTitleSelector, textGetter: ytTitleText, textSetter: ytTitleSetter, compact: true, small: true, noReplace: true, title: true },
             { name: '列表与侧栏标题', selector: listTitleSelector(YT_LIST_TITLES), textGetter: listTitleText, textSetter: listTitleSetter(ytListPlace), noReplace: true, noPending: true, title: true },
             { name: '评论区', selector: baseSelector('#content>#content-text'), textGetter: baseTextGetter, textSetter: expandSetter },
             { name: '视频简介', selector: baseSelector('#content>#description>.content,.ytd-text-inline-expander>.yt-core-attributed-string'), textGetter: baseTextGetter, textSetter: expandSetter },
-            { name: 'CC字幕', desc: '双语字幕：整句翻译，后台预翻译', selector: () => [], textGetter: () => '', textSetter: () => {}, settings: SUB_SETTINGS }, // 由 YtSubs 单独处理
         ],
     },
     {
@@ -1842,7 +1480,7 @@ const GetActiveRule = () => rules.find(item => item.matcher.test(document.locati
 /* ============================ 扫描器(MutationObserver 替代 20ms 轮询) ============================ */
 
 // 与翻译无关的高频变更区域(YouTube 播放器控制栏的进度/时间、悬浮提示), 其中的变更不触发扫描
-// 字幕容器每跳一个词都会变, 双语字幕由 YtSubs 定时处理, 不需要触发整页扫描
+// 字幕容器每跳一个词都会变, 与翻译无关(不翻译字幕), 不触发扫描
 const NOISY_SELECTOR = '.ytp-chrome-bottom,.ytp-tooltip,.ytp-caption-window-container';
 
 function isIgnorableMutation(m) {
@@ -1944,7 +1582,7 @@ const Scanner = {
             if (!this.rule || !Translator.engine) return; // 无匹配规则或本站关闭翻译: 不做逐条过滤(重新开启时会补扫)
             if (mutations.some(m => !isIgnorableMutation(m))) this.schedule();
         });
-        // 不监听 characterData: 文本节点原地改写(字幕、计时器)频率高, 而待翻译内容总是以新增节点出现
+        // 不监听 characterData: 文本节点原地改写(计时器等)频率高, 而待翻译内容总是以新增节点出现
         this.observer.observe(document.documentElement, { childList: true, subtree: true });
         window.addEventListener('popstate', () => this.checkUrl());
         setInterval(() => this.checkUrl(), 500); // SPA 路由兜底检测, 开销很小
@@ -1993,7 +1631,7 @@ const Scanner = {
         el.dataset[MARK] = 'processed';
         if (!text || shouldSkip(text, rule)) return; // 去掉链接后为空(纯链接帖)也标记, 避免反复读取
         const job = () => this.translateElement(el, rule, option, text, rawText);
-        // 默认等元素滚动到可视区附近再请求翻译; 字幕等即时内容不等待
+        // 默认等元素滚动到可视区附近再请求翻译; eager 选项不等待
         if (option.eager || !siteSetting('lazy_translate', rule)) job();
         else Lazy.observe(el, job);
     },
@@ -2005,7 +1643,7 @@ const Scanner = {
         const enabled = GM_getValue(`enable_option:${rule.name}-${option.name}`, true) && !(option.title && !siteSetting('translate_title', rule));
         if (!Translator.engine || this.rule !== rule || !enabled || Translator.isDown() || current !== rawText) { release(el); return; }
         const params = { element: el, translatorName: Translator.engineName, rawText, rule, option };
-        // 请求较慢时在原文后显示「翻译中」小动画; 字幕等即时内容不显示, 避免闪烁
+        // 请求较慢时在原文后显示「翻译中」小动画; eager / noPending 选项不显示
         const pending = option.eager || option.noPending ? null : Pending.show(el);
         const settle = () => Pending.hide(pending);
         // 成功/失败分开处理: 插入译文时的异常不能被当成翻译失败(否则会重复插入一段报错)
@@ -2226,13 +1864,6 @@ function initPanel() {
         return s;
     };
     const keyHint = name => (/需Key/.test(name) ? '该引擎需要 API Key，请点击下方「API Key」填写' : '');
-    // 多选一的设置(如双语字幕样式)
-    const choiceSelect = spec => {
-        const s = h('select', { onchange: () => { GM_setValue(spec.key, s.value); applied(); } },
-            spec.choices.map(([v, label]) => h('option', { value: v, textContent: label })));
-        s.value = choiceOf(spec);
-        return s;
-    };
 
     const pages = { site: h('div', { className: 'page' }), global: h('div', { className: 'page' }), rules: h('div', { className: 'page' }) };
 
@@ -2263,13 +1894,10 @@ function initPanel() {
             const title = group.length > 1 ? `翻译位置 · ${r.name}${r === rule ? '（当前页面）' : ''}` : '翻译位置';
             page.append(sec(title, ...r.options.map(option => {
                 const enableKey = `enable_option:${r.name}-${option.name}`;
-                // 自带专用设置的位置(双语字幕)显示这些设置; 「显示翻译源/替换式翻译」对它不适用
-                const extra = option.settings
-                    ? option.settings.map(spec => row(spec.label, choiceSelect(spec)))
-                    : adv.map(([key, def]) => row(def.declare, tri(`option_setting:${key}:${r.name}-${option.name}`, () => siteSetting(key, r), '本站')));
+                const extra = adv.map(([key, def]) => row(def.declare, tri(`option_setting:${key}:${r.name}-${option.name}`, () => siteSetting(key, r), '本站')));
                 return h('div', { className: 'opt' },
                     row(option.name, sw(GM_getValue(enableKey, true), v => { GM_setValue(enableKey, v); applied(); }), option.desc),
-                    h('details', {}, h('summary', { textContent: option.settings ? '字幕设置' : '显示方式' }), extra));
+                    h('details', {}, h('summary', { textContent: '显示方式' }), extra));
             })));
         }
     };
@@ -2478,7 +2106,6 @@ const Settings = {
         // 网站级键全部监听: 其他标签页改了网站设置时, 本页面板的三态按钮也能同步刷新
         const siteKeys = ['translate_choice', ...Object.keys(BASE_OPTIONS).filter(k => BASE_OPTIONS[k].site)];
         const keys = [...Object.keys(BASE_OPTIONS), 'translate_choice', 'show_translate_ball', 'position_top', 'position_right', 'position_dock', ...rules.map(r => 'enable_rule:' + r.name),
-            ...SUB_SETTINGS.map(s => s.key),
             ...[...new Set(rules.map(siteOf))].flatMap(s => siteKeys.map(k => `site_setting:${k}:${s}`))];
         for (const key of keys) GM_addValueChangeListener(key, () => this.scheduleApply());
     },
@@ -2489,7 +2116,6 @@ const Settings = {
     apply() {
         for (const [key, def] of Object.entries(BASE_OPTIONS)) CFG[key] = normBool(GM_getValue(key, def.default_value));
         syncEngine();
-        YtSubs.restyle(); // 字幕样式可能变了: 下一帧按新设置重画
         if (!siteSetting('lazy_translate', GetActiveRule())) Lazy.flush();
         Scanner.start(); // 未启动则启动, 已启动则按新的规则开关重新匹配并重扫
         if (IS_TOP) {
@@ -2516,11 +2142,12 @@ async function bootstrap() {
     if (typeof __TEST__ !== 'undefined') return; // 测试环境只加载定义
     if (IS_TOP) registerMenus();
     await Cache.init();
+    // 清理 v1.7–1.8 双语字幕留下的设置(字幕翻译已移除)
+    for (const k of ['yt_sub_style', 'yt_sub_pos', 'yt_sub_size', 'enable_option:youtube pc通用-CC字幕']) { try { GM_deleteValue(k); } catch (e) { /* 忽略 */ } }
     const name = resolveEngineName(GetActiveRule());
     Translator.use(name === OFF_ENGINE ? null : name);
     // 始终启动: 全局或本站关闭时也要监听站内跳转, 跳到单独开启了翻译的网站/页面后才能开始翻译
     Scanner.start();
-    if (IS_TOP && location.hostname === 'www.youtube.com') YtSubs.init(); // 双语字幕(自带定时检查, 不依赖 DOM 变更)
     if (!Translator.engine) console.log('[翻译机] 翻译已关闭');
     if (IS_TOP && !Panel.ball && GM_getValue('show_translate_ball', true)) initPanel(); // 启动期间菜单可能已创建过面板
     // 冷却结束、切换引擎: 重扫页面并刷新悬浮球状态
