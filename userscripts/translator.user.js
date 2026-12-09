@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         翻译机（修复版）
 // @namespace    http://tampermonkey.net/
-// @version      1.12.0
+// @version      1.13.0
 // @description  将常用社交网站的内容翻译为中文，直接请求翻译服务，不经过中间服务器；也可接入自己的大语言模型（LLM，OpenAI 兼容接口）。基于 HolynnChen「翻译机」0.99 修复重构。
 // @author       HolynnChen（原作者）
 // @homepageURL  https://github.com/LINKKDON/scripts
@@ -98,6 +98,7 @@ function request(details) {
                 const hint = HTTP_HINT[res.status] ? `（${HTTP_HINT[res.status]}）` : '';
                 const err = new TranslateError(`HTTP ${res.status}${hint}`, { status: res.status }); // 是否致命由引擎决定(见 markFatalForKeyed)
                 try { err.body = typeof res.responseText === 'string' ? res.responseText.slice(0, 4000) : ''; } catch (e) { /* 忽略 */ }
+                try { const m = /^retry-after:\s*(\d+)/im.exec(res.responseHeaders || ''); if (m) err.retryAfter = Number(m[1]); } catch (e) { /* 忽略 */ }
                 reject(err);
             },
             onerror: () => reject(new TranslateError('网络错误')),
@@ -119,7 +120,7 @@ async function withRetry(task, times = 3, baseDelay = 600, shouldContinue = null
             return await task();
         } catch (err) {
             lastErr = err;
-            if (err && err.fatal) break;
+            if (err && (err.fatal || err.rateLimited)) break; // 限流由 Translator.run 统一退避, 不在这里快速重试
             if (shouldContinue && !shouldContinue()) break;
             if (i < times - 1) {
                 await sleep(baseDelay * 2 ** i + Math.random() * 300);
@@ -689,7 +690,8 @@ const ENGINES = {
     // 用户自己配置的大模型(OpenAI 兼容接口): 批量时让模型按 JSON 数组返回, 格式不对就逐条翻译
     [AI_ENGINE]: defineEngine({
         keyId: 'ai', // 需要用户配置: 不作为其他引擎失败时的备用, 免得悄悄消耗付费额度
-        maxChars: 2000, batchSize: 8, batchChars: 3000,
+        // 小批量、高并发: 模型要写完整批才返回, 批越大首段出现越晚; 拆小后各批并行, 先完成的先显示
+        maxChars: 2000, batchSize: 4, batchChars: 1200, concurrency: 6, // 并发遇到限流会自动减半, 见 Translator.throttle
         ready() { const c = aiCfg(); return !!(c.base && c.model); },
         cacheTag() { return aiCfg().model; }, // 换模型后不沿用旧模型的缓存译文
         async translateBatch(texts) {
@@ -700,9 +702,20 @@ const ENGINES = {
             if (texts.length === 1) return [await one(texts[0])];
             const list = parseAiList(await aiCall(cfg, [sys, { role: 'user', content: aiBatchPrompt(texts) }]), texts.length);
             if (list) return list;
-            console.warn('[翻译机] AI 没有按格式返回批量结果，改为逐条翻译');
-            const out = [];
-            for (let i = 0; i < texts.length; i += 3) out.push(...await Promise.all(texts.slice(i, i + 3).map(one)));
+            console.warn('[翻译机] LLM 没有按格式返回批量结果，改为逐条翻译');
+            // 逐条翻译(每批最多 2 条同时): 单条因内容被拒(400 等)只让这一条报错; 限流、配置、网络与 5xx 错误抛给上层退避/重试(整批重发)
+            const out = new Array(texts.length).fill('');
+            const isHard = err => !err || err.fatal || !err.status || err.status === 429 || err.status >= 500 || [401, 403, 404, 456].includes(err.status);
+            let next = 0, hard = null, firstErr = null, ok = 0;
+            const worker = async () => {
+                while (next < texts.length && !hard) {
+                    const i = next++;
+                    try { out[i] = await one(texts[i]); ok++; } catch (err) { firstErr = firstErr || err; if (isHard(err)) hard = err; }
+                }
+            };
+            await Promise.all([worker(), worker()]);
+            if (hard) throw hard;
+            if (!ok && firstErr) throw firstErr; // 全部失败: 按整批失败处理
             return out;
         },
     }),
@@ -757,6 +770,10 @@ function resolveEngineName(rule = null) {
 const Translator = {
     MAX_CONCURRENCY: 4,
     BATCH_WAIT: 40,
+    limit: 0,     // 当前并发上限: 从引擎上限开始, 遇到限流减半, 连续成功后逐步恢复
+    okStreak: 0,
+    holdUntil: 0,   // 限流时按 Retry-After 暂停发出新请求(进行中的请求不受影响)
+    holdTimer: null,
     engineName: null,
     engine: null,
     inflight: new Map(),
@@ -779,32 +796,61 @@ const Translator = {
         this.preferred = name;
         this.switchTo(name);
     },
+    resetRate() { // 并发上限、限流等待清零; 清掉旧的等待定时器, 队列不空就续跑
+        this.limit = 0; this.okStreak = 0; this.holdUntil = 0;
+        clearTimeout(this.holdTimer); this.holdTimer = null;
+        if (this.queue && this.queue.length) setTimeout(() => this.pump(), 0);
+    },
     switchTo(name) {
         const changed = this.engineName !== name;
         this.engineName = name;
         this.engine = ENGINES[name] || null;
-        if (changed) this.emit();
+        if (changed) { this.resetRate(); this.emit(); } // 换引擎后并发上限按新引擎重新计算
     },
-    async translate(text) {
+    async translate(text, urgent = false) {
         if (!this.engine) throw new TranslateError('未选择翻译引擎', { fatal: true });
         const chunks = splitText(text, this.engine.maxChars || 1000);
-        const results = await Promise.all(chunks.map(c => (c.trim() ? this.translateUnit(c) : Promise.resolve({ text: c, engine: null }))));
+        const results = await Promise.all(chunks.map(c => (c.trim() ? this.translateUnit(c, urgent) : Promise.resolve({ text: c, engine: null }))));
         const engine = [...new Set(results.map(r => r.engine).filter(Boolean))].join(' + ') || this.engineName;
         const texts = results.map(r => r.text);
         return { text: chunks.length === 1 ? texts[0] : joinChunks(chunks, texts), engine };
     },
-    translateUnit(text) {
+    translateUnit(text, urgent = false) {
         const key = Cache.key(cacheName(this.engineName), text);
         const cached = Cache.get(key);
         if (cached != null) return Promise.resolve({ text: cached, engine: this.engineName });
         // 进行中的请求按原文去重(与引擎无关): 自动切换后同一原文不会重复请求
-        if (this.inflight.has(text)) return this.inflight.get(text);
+        if (this.inflight.has(text)) {
+            if (urgent) this.promote(text);
+            return this.inflight.get(text);
+        }
         const promise = new Promise((resolve, reject) => {
-            this.queue.push({ text, resolve, reject }); // 缓存在完成时按实际引擎写入
+            const item = { text, resolve, reject, urgent }; // 缓存在完成时按实际引擎写入
+            const at = urgent ? this.queue.findIndex(q => !q.urgent) : -1; // 可视区内的先翻译
+            if (at < 0) this.queue.push(item); else this.queue.splice(at, 0, item);
             this.schedule();
         }).finally(() => this.inflight.delete(text));
         this.inflight.set(text, promise);
         return promise;
+    },
+    maxConc() {
+        const cap = (this.engine && this.engine.concurrency) || this.MAX_CONCURRENCY;
+        if (!this.limit || this.limit > cap) this.limit = cap;
+        return this.limit;
+    },
+    throttle() { this.limit = Math.max(1, Math.floor(this.maxConc() / 2)); this.okStreak = 0; },
+    relax() {
+        const cap = (this.engine && this.engine.concurrency) || this.MAX_CONCURRENCY;
+        if (this.limit < cap && ++this.okStreak >= 4) { this.limit++; this.okStreak = 0; this.pump(); }
+    },
+    // 已在排队的同一段原文又以可视区请求到来(页面上重复出现的文字): 提前到优先区; 已标记的元素之后滚进可视区不会走到这里
+    promote(text) {
+        const i = this.queue.findIndex(q => q.text === text && !q.urgent);
+        if (i < 0) return;
+        const [item] = this.queue.splice(i, 1);
+        item.urgent = true;
+        const at = this.queue.findIndex(q => !q.urgent);
+        if (at < 0) this.queue.push(item); else this.queue.splice(at, 0, item);
     },
     schedule() {
         if (this.timer) return;
@@ -824,7 +870,13 @@ const Translator = {
         return batch;
     },
     pump() {
-        while (this.active < this.MAX_CONCURRENCY && this.queue.length) {
+        const hold = this.holdUntil - Date.now();
+        if (hold > 0) { // 限流等待中: 到点后再按新的并发上限取批
+            if (!this.holdTimer) this.holdTimer = setTimeout(() => { this.holdTimer = null; this.pump(); }, hold + 20);
+            return;
+        }
+        const max = this.maxConc();
+        while (this.active < max && this.queue.length) {
             const batch = this.takeBatch();
             this.active++;
             this.run(batch).finally(() => {
@@ -849,6 +901,7 @@ const Translator = {
                     () => this.engineName === name && !this.isDown());
                 this.failedAt.delete(name);
                 this.keyed400 = 0;
+                this.relax();
                 // 冷却期间仍有引擎成功: 解除冷却并改用它
                 if (this.isDown()) {
                     this.downUntil = 0;
@@ -861,7 +914,8 @@ const Translator = {
                 }
                 batch.forEach((item, i) => {
                     const value = String(results[i] == null ? '' : results[i]);
-                    if (value.trim()) Cache.set(Cache.key(cname, item.text), value);
+                    if (!value.trim()) { const e = new TranslateError('翻译异常'); e.engine = name; return item.reject(e); } // 空结果按失败显示, 「重试失败项」能找到它
+                    Cache.set(Cache.key(cname, item.text), value);
                     item.resolve({ text: value, engine: name });
                 });
                 return;
@@ -871,6 +925,16 @@ const Translator = {
                 // 等待期间引擎已被用户或其他批次换掉: 不归咎当前选择的引擎, 直接用新引擎重试(关闭翻译则结束)
                 if (this.engineName !== name) { if (!this.engine) break; continue; }
                 // 400 多是这一批内容本身的问题(审核、过长): 只让这一批报错; 其他错误(Key/地址/模型/网络)进入冷却并提示
+                // LLM 限流(429): 并发减半, 按 Retry-After(或 4/8/12/16 秒)等待后只重试这一批, 不进入全局暂停; 重试 4 次后仍限流才暂停
+                if (keyed && err && err.status === 429 && batch.every(it => (it.rateHits || 0) < 4)) {
+                    const hits = Math.max(...batch.map(it => (it.rateHits = (it.rateHits || 0) + 1)));
+                    if (Date.now() >= this.holdUntil) this.throttle(); // 多批同时限流: 同一等待窗口内只减半一次
+                    const wait = Math.min(30000, (err.retryAfter > 0 ? err.retryAfter * 1000 : 4000 * hits) + Math.random() * 500);
+                    this.holdUntil = Math.max(this.holdUntil, Date.now() + wait);
+                    console.warn(`[翻译机] 「${name}」限流，并发降为 ${this.limit}，${Math.round(wait / 1000)} 秒后重试`);
+                    this.queue.unshift(...batch); // 放回队首并释放名额: 等待结束后由 pump() 按新的并发上限重新取批
+                    return;
+                }
                 if (keyed) {
                     // 不少服务对「模型不存在」也返回 400: 连续 3 批 400 或报错提到 model 时按配置错误处理, 免得每批都报错
                     const bad400 = err.status === 400 && (++this.keyed400 >= 3 || /model/i.test(err.message || ''));
@@ -929,6 +993,7 @@ const Translator = {
         this.failedSnapshot = null;
         this.failedAt.clear();
         this.keyed400 = 0;
+        this.resetRate(); // 手动重试时并发上限也恢复
         if (this.preferred && ENGINES[this.preferred]) this.switchTo(this.preferred); // 手动重试从用户选择的引擎重新开始
         clearTimeout(this.downTimer);
         this.emit();
@@ -937,6 +1002,7 @@ const Translator = {
 
 // 只有需要用户配置的引擎(LLM 翻译)才把 400/401/403/404/456 视为致命错误(不再重试); 免 Key 引擎的这些状态多为临时拦截/限流, 照常重试
 function markFatalForKeyed(engine, err) {
+    if (err && engine && engine.keyId && err.status === 429) err.rateLimited = true;
     if (err && engine && engine.keyId && [400, 401, 403, 404, 456].includes(err.status)) {
         err.fatal = true;
         if (!err.keyHinted) {
@@ -1330,6 +1396,29 @@ function paragraphSelector(roots, exclude = null, { wrap = true } = {}) {
     };
 }
 
+// 帖子正文、简介等长文: 容器里有段落/列表/小标题(或用空行分段)时逐段翻译; 只有一段文字时整块翻译
+// wrap: false 用于 React 等前端框架渲染的正文: 只翻译现成的段落元素, 不移动站点节点
+const hasLooseText = root => Array.from(root.childNodes).some(n => (n.nodeType === 3
+    || (n.nodeType === 1 && !BLOCK_TAGS.has(n.tagName) && !n.matches('br,.' + NODE_CLASS) && !n.querySelector(BLOCK_SEL))) && hasWords(n.textContent));
+function longTextSelector(css, { wrap = true, exclude = null } = {}) {
+    return () => {
+        const out = new Set();
+        for (const root of document.querySelectorAll(css)) {
+            if (root.dataset[MARK] || claimed.has(root) || isOwnNode(root) || (root.parentElement && root.parentElement.closest('[data-' + MARK + ']'))) continue;
+            if (wrap && (root.querySelector(BLOCK_SEL) || hasDoubleBr(root))) splitParagraphs(root); // 只有一段的正文不改写 DOM
+            // 没有分段, 或(不能包裹时)段落之外还有零散文字: 整块翻译(内部已有译文的不再整块读取)
+            const split = !!root.querySelector(BLOCK_SEL + ',.' + PARA_CLASS);
+            if (!split || (!wrap && hasLooseText(root))) {
+                if (!root.querySelector('[data-' + MARK + ']')) { out.add(root); continue; }
+                if (!split) continue; // 段落已部分译过(之后又冒出零散文字)时不再整块翻译, 继续逐段补译
+            }
+            for (const el of paragraphUnits(root, exclude, false)) out.add(el);
+        }
+        return [...out];
+    };
+}
+const unionSelector = (...fns) => () => [...new Set(fns.flatMap(f => f()))];
+
 // Steam 新版活动详情/新闻(React 渲染, 类名是哈希): role=paragraph 段落和 BB_ 开头的小标题/格式类所在的最外层容器就是正文
 function steamEventBodies(scopeSel) {
     return () => {
@@ -1551,7 +1640,7 @@ const rules = [
         matcher: /^https:\/\/m\.youtube\.com\/watch/,
         options: [
             { name: '评论区', selector: baseSelector('.comment-text.user-text'), textGetter: baseTextGetter, textSetter: baseTextSetter },
-            { name: '视频简介', selector: baseSelector('.slim-video-metadata-description'), textGetter: baseTextGetter, textSetter: baseTextSetter },
+            { name: '视频简介', selector: longTextSelector('.slim-video-metadata-description', { wrap: false }), textGetter: baseTextGetter, textSetter: baseTextSetter },
         ],
     },
     {
@@ -1567,7 +1656,7 @@ const rules = [
         matcher: /^https:\/\/old\.reddit\.com(\/|$)/,
         options: [
             { name: '帖子标题', selector: baseSelector('.thing.link p.title'), textGetter: firstLinkText('a.title'), textSetter: baseTextSetter, compact: true, noReplace: true, title: true },
-            { name: '帖子内容', selector: baseSelector('.thing.link .usertext-body > div.md'), textGetter: baseTextGetter, textSetter: baseTextSetter },
+            { name: '帖子内容', selector: longTextSelector('.thing.link .usertext-body > div.md'), textGetter: baseTextGetter, textSetter: baseTextSetter },
             { name: '评论区', selector: baseSelector('.thing.comment .usertext-body > div.md'), textGetter: baseTextGetter, textSetter: baseTextSetter },
         ],
     },
@@ -1577,7 +1666,7 @@ const rules = [
         options: [
             // 信息流里标题是链接: 不做替换, 否则点击只会切换原文而无法跳转(与旧版一致)
             { name: '帖子标题', selector: baseSelector('*[slot=title][id|=post-title]'), textGetter: baseTextGetter, textSetter: baseTextSetter, compact: true, noReplace: true, title: true },
-            { name: '帖子内容', selector: baseSelector('div[slot=text-body]>div>div[id*=-post-rtjson-content]'), textGetter: baseTextGetter, textSetter: baseTextSetter },
+            { name: '帖子内容', selector: longTextSelector('div[slot=text-body]>div>div[id*=-post-rtjson-content]', { wrap: false }), textGetter: baseTextGetter, textSetter: baseTextSetter },
             // 评论外层 #t1_xxx-comment-rtjson-content 包着内层 #t1_xxx-post-rtjson-content, 只取外层避免重复翻译
             { name: '评论区', selector: baseSelector('div[slot=comment][id$=-comment-rtjson-content]'), textGetter: baseTextGetter, textSetter: baseTextSetter },
         ],
@@ -1636,7 +1725,7 @@ const rules = [
                     baseTextSetter(options);
                 },
             },
-            { name: '帖子内容', selector: baseSelector('div.q-text>span>span.q-box:has(p.q-text),div.q-box>div.q-box>div.q-text>span.q-box:has(p.q-text)'), textGetter: baseTextGetter, textSetter: baseTextSetter },
+            { name: '帖子内容', selector: longTextSelector('div.q-text>span>span.q-box:has(p.q-text),div.q-box>div.q-box>div.q-text>span.q-box:has(p.q-text)', { wrap: false }), textGetter: baseTextGetter, textSetter: baseTextSetter },
         ],
     },
     {
@@ -1684,7 +1773,7 @@ const rules = [
         matcher: /^https:\/\/news\.ycombinator\.com\//,
         options: [
             { name: '标题', selector: baseSelector('span.titleline'), textGetter: firstLinkText(':scope > a'), textSetter: baseTextSetter, compact: true, noReplace: true, title: true },
-            { name: '正文', selector: baseSelector('.toptext'), textGetter: baseTextGetter, textSetter: baseTextSetter },
+            { name: '正文', selector: longTextSelector('.toptext'), textGetter: baseTextGetter, textSetter: baseTextSetter },
             { name: '评论', selector: baseSelector('.commtext'), textGetter: baseTextGetter, textSetter: baseTextSetter },
         ],
     },
@@ -1725,13 +1814,13 @@ const rules = [
         name: 'steam社区',
         matcher: /^https:\/\/steamcommunity\.com\//,
         options: [
-            { name: '用户评测', selector: baseSelector('.apphub_CardTextContent,#ReviewText'), textGetter: steamCardText, textSetter: baseTextSetter },
+            { name: '用户评测', selector: unionSelector(baseSelector('.apphub_CardTextContent'), longTextSelector('#ReviewText')), textGetter: steamCardText, textSetter: baseTextSetter },
             { name: '创意工坊标题', selector: baseSelector('.workshopItemTitle'), textGetter: baseTextGetter, textSetter: workshopTitleSetter, compact: true, small: true, noReplace: true, title: true },
             { name: '创意工坊列表标题', selector: listTitleSelector('a[href*="/sharedfiles/filedetails/?id="]', workshopListFilter), textGetter: listTitleText, textSetter: listTitleSetter((el, span) => el.parentElement.after(span)), noReplace: true, noPending: true, title: true },
             // 模组描述与指南简介都是 #highlightContent; 指南各小节是 .subSectionDesc
             { name: '创意工坊描述', selector: paragraphSelector('.workshopItemDescription,#highlightContent,.subSectionDesc'), textGetter: baseTextGetter, textSetter: baseTextSetter },
             { name: '讨论标题', selector: baseSelector('.forum_op .topic'), textGetter: baseTextGetter, textSetter: baseTextSetter, compact: true, title: true },
-            { name: '留言与讨论', selector: baseSelector('.commentthread_comment_text,.forum_op .content'), textGetter: baseTextGetter, textSetter: baseTextSetter },
+            { name: '留言与讨论', selector: unionSelector(baseSelector('.commentthread_comment_text'), longTextSelector('.forum_op .content')), textGetter: baseTextGetter, textSetter: baseTextSetter },
         ],
     },
     {
@@ -1749,7 +1838,7 @@ const rules = [
             { name: '模组标题', selector: baseSelector('#pagetitle > h1'), textGetter: baseTextGetter, textSetter: baseTextSetter, compact: true, small: true, noReplace: true, title: true },
             // 模组列表(新版 data-e2eid, 旧版 .tile-name)
             { name: '模组列表标题', selector: listTitleSelector('[data-e2eid="mod-tile-title"],.mod-tile .tile-name a'), textGetter: listTitleText, textSetter: listTitleSetter((el, span) => el.after(span)), noReplace: true, noPending: true, title: true },
-            { name: '模组简介', selector: baseSelector('.container.tab-description > p'), textGetter: baseTextGetter, textSetter: baseTextSetter },
+            { name: '模组简介', selector: longTextSelector('.container.tab-description > p'), textGetter: baseTextGetter, textSetter: baseTextSetter },
             { name: '模组描述', selector: paragraphSelector('.mod_description_container'), textGetter: baseTextGetter, textSetter: baseTextSetter },
             { name: '评论', selector: baseSelector('.comment-content-text'), textGetter: baseTextGetter, textSetter: baseTextSetter },
         ],
@@ -1771,6 +1860,11 @@ function isIgnorableMutation(m) {
         return Array.from(m.addedNodes).every(n => n.nodeType === 1 && n.classList.contains(NODE_CLASS));
     }
     return false;
+}
+
+// 元素是否在当前可视区内: 这些内容优先请求, 可视区外(预加载范围内)的排在后面
+function inViewport(el) {
+    try { const r = el.getBoundingClientRect(); return r.bottom > 0 && r.top < (window.innerHeight || 0); } catch (e) { return false; }
 }
 
 // 延迟翻译: 元素滚动到可视区附近(上下 800px)才发请求, 省付费额度, 也少触发免费接口限流
@@ -1928,7 +2022,7 @@ const Scanner = {
         const pending = option.eager || option.noPending ? null : Pending.show(el);
         const settle = () => Pending.hide(pending);
         // 成功/失败分开处理: 插入译文时的异常不能被当成翻译失败(否则会重复插入一段报错)
-        Translator.translate(text).then(result => {
+        Translator.translate(text, inViewport(el)).then(result => {
             settle(); // 先移除动画, 替换模式下才不会把它当成原文保存
             if (!el.isConnected) return;
             if (!Translator.engine) { release(el); return; } // 请求途中翻译被关闭: 不再插入译文
