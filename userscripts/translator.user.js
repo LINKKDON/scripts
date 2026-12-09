@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         翻译机（修复版）
 // @namespace    http://tampermonkey.net/
-// @version      1.3.1
+// @version      1.4.0
 // @description  将常用社交网站的内容翻译为中文，直接请求翻译服务，不经过中间服务器。基于 HolynnChen「翻译机」0.99 修复重构。
 // @author       HolynnChen（原作者）
 // @homepageURL  https://github.com/LINKKDON/scripts
@@ -192,14 +192,25 @@ const RE_LETTER = /\p{L}/gu;
 const TRAD_CHARS = new Set('這個們來時會說對還發經過問題關開點學國實現樣變話應麼將當從進動電給買聽體與無頭見長門車書東區義愛號灣藝歡錢產萬業處邊認識讓請謝氣歲員場報機導讀寫為網頁圖聯統麗陽陰際隊雙雜難靈須顯風飛飯館馬驗魚鳥麥黃齊龍龜歷屬');
 const SIMP_CHARS = new Set('这个们来时会说对还发经过问题关开点学国实现样变话应么将当从进动电给买听体与无头见长门车书东区义爱号湾艺欢钱产万业处边认识让请谢气岁员场报机导读写为网页图联统丽阳阴际队双杂难灵须显风飞饭馆马验鱼鸟麦黄齐龙龟历属');
 const countOf = (str, re) => (str.match(re) || []).length;
+const RE_LATIN = /\p{Script=Latin}/gu;
+const RE_LATIN_WORD = /\p{Script=Latin}+/gu;
+const RE_HAN_RUN = /[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]+/g;
 
 function detectLang(text) {
     const s = String(text || '');
     const letters = countOf(s, RE_LETTER);
     if (!letters) return 'none';
-    if (countOf(s, RE_KANA) / letters > 0.05) return 'ja';
-    if (countOf(s, RE_HANGUL) / letters > 0.3) return 'ko';
-    if (countOf(s, RE_HAN) / letters >= 0.5) {
+    // 拉丁字母按「单词」计数: 中文里夹带的代码、命令、产品名(如 TypeScript、npm install、config.yaml)
+    // 一个单词就是十几个字母, 按字母算会把整段中文判成外文(GitHub 上尤其常见)
+    const words = countOf(s, RE_LATIN_WORD);
+    const units = letters - countOf(s, RE_LATIN) + words * 1.5;
+    if (countOf(s, RE_KANA) / units > 0.05) return 'ja';
+    if (countOf(s, RE_HANGUL) / units > 0.3) return 'ko';
+    const han = countOf(s, RE_HAN);
+    // 汉字很少、连成一段, 且英文单词较多时, 多半是英文句子里夹的人名/地名(如 visiting 北京大学), 要求更高比例;
+    // 「fix: 修复 bug」「求 PR」这类短句英文单词少, 仍按中文处理
+    const threshold = han < 6 && words > 3 && countOf(s, RE_HAN_RUN) < 2 ? 0.5 : 0.35;
+    if (han && han / units >= threshold) {
         let trad = 0, simp = 0;
         for (const ch of s) {
             if (TRAD_CHARS.has(ch)) trad++;
@@ -902,8 +913,13 @@ function optionSetting(key, rule, option) {
     return v === null || v === undefined ? siteSetting(key, rule) : normBool(v);
 }
 
-// 译文前的引擎小标签: 必应翻译 → 必应, 有道翻译mobile → 有道, DeepL API(需Key) → DeepL; 多引擎分段时逐个缩写
-const shortOne = name => String(name || '').replace(/（.*?）|\(.*?\)/g, '').replace(/mobile$|\s*API$/i, '').replace(/翻译$/, '').trim() || name;
+// 译文前的引擎小标签用英文短名: 必应翻译 → Bing, 有道翻译mobile → Youdao; 多引擎分段时逐个转换
+const ENGINE_LABEL = {
+    '必应翻译': 'Bing', '谷歌翻译': 'Google', '有道翻译mobile': 'Youdao', '彩云小译': 'Caiyun',
+    'DeepL API(需Key)': 'DeepL', '微软Azure(需Key)': 'Azure', 'Google Cloud(需Key)': 'Google Cloud',
+};
+const shortOne = name => ENGINE_LABEL[name]
+    || String(name || '').replace(/（.*?）|\(.*?\)/g, '').replace(/mobile$|\s*API$/i, '').replace(/翻译$/, '').trim() || name;
 const shortEngine = name => String(name || '').split(' + ').map(shortOne).join(' + ');
 
 function engineBadge(name) {
@@ -912,7 +928,7 @@ function engineBadge(name) {
     b.dataset[MARK] = 'processed';
     b.textContent = shortEngine(name);
     b.title = name;
-    b.style.cssText = 'display:inline-block;font-size:0.72em;line-height:1.35;padding:0 0.35em;margin-right:0.45em;border:1px solid currentColor;border-radius:0.3em;opacity:0.5;vertical-align:0.08em;user-select:none;white-space:nowrap';
+    b.style.cssText = 'display:inline-block;font-size:0.72em;line-height:1.35;padding:0 0.35em;margin-right:0.45em;border:1px solid currentColor;border-radius:0.3em;opacity:0.7;vertical-align:0.08em;user-select:none;white-space:nowrap;letter-spacing:0.02em';
     return b;
 }
 
@@ -932,10 +948,10 @@ function baseTextSetter({ element, translatorName, text, rawText, rule, option, 
     const spanNode = document.createElement('span');
     spanNode.className = NODE_CLASS;
     spanNode.dataset[MARK] = 'processed';
-    // 非替换: 译文另起一行; 普通内容左侧加细线与原文区分, compact 只换行; 替换模式保持行内
+    // 非替换: 译文另起一行并稍微淡化, 与原文区分; 普通内容左侧再加细线、字号略小, compact 只换行; 替换模式保持行内原样
     spanNode.style.cssText = replace ? 'white-space:pre-wrap'
-        : compact ? 'display:block;white-space:pre-wrap;margin-top:0.15em'
-        : 'display:block;white-space:pre-wrap;margin-top:0.4em;padding-left:0.6em;border-left:2px solid rgba(128,128,128,0.4)';
+        : compact ? 'display:block;white-space:pre-wrap;margin-top:0.15em;opacity:0.78'
+        : 'display:block;white-space:pre-wrap;margin-top:0.4em;padding-left:0.6em;border-left:2px solid rgba(128,128,128,0.35);opacity:0.8;font-size:0.95em';
     const fill = body => {
         spanNode.replaceChildren();
         if (showInfo) spanNode.append(engineBadge(translatorName));
@@ -1277,7 +1293,8 @@ const rules = [
             { name: '简介', selector: baseSelector('.game_description_snippet'), textGetter: baseTextGetter, textSetter: baseTextSetter },
             // 新式 BBCode 描述按段落/列表项/小标题翻译; 老游戏的纯文本描述整块翻译; 另含抢先体验说明
             // 整块翻译(长文本自动分段请求), 不逐段插入
-            { name: '关于此游戏', selector: baseSelector('#game_area_description,#devnotes_expander', outermost), textGetter: steamAboutText, textSetter: steamAboutSetter, noReplace: true },
+            // noPending: 描述被折叠到 850px, 末尾的「翻译中」动画看不到
+            { name: '关于此游戏', selector: baseSelector('#game_area_description,#devnotes_expander', outermost), textGetter: steamAboutText, textSetter: steamAboutSetter, noReplace: true, noPending: true },
             // 活动卡片整体是链接: 只取标题与摘要(div), 日期(span)和 NEWS 标签不翻译
             { name: '近期活动与公告', selector: textBlockSelector('[data-featuretarget="events-row"] a.OtherEvents_EventCtn', { minLen: 6, tags: 'div', allowLinks: true, visibleOnly: true }), textGetter: baseTextGetter, textSetter: baseTextSetter, compact: true, noReplace: true },
             // 新版评测卡片整体是 [role=button]: 只取卡片内文字, 卡片外的「显示 N 篇符合筛选条件的评测」和筛选说明不取
@@ -1368,6 +1385,52 @@ const Lazy = {
     },
 };
 
+// 翻译中的小动画: 请求超过 300ms 才显示(命中缓存时不闪), 三个圆点依次起伏; 用 Web Animations, 不往页面注入样式
+const Pending = {
+    DELAY: 300,
+    show(el) {
+        const p = { node: null, timer: null, anims: [] };
+        p.timer = setTimeout(() => {
+            p.timer = null;
+            if (!el.isConnected) return;
+            const node = document.createElement('span');
+            node.className = NODE_CLASS;
+            node.dataset[MARK] = 'processed';
+            node.title = '翻译中…';
+            node.style.cssText = 'display:inline-flex;align-items:center;gap:0.22em;margin-left:0.45em;vertical-align:middle;opacity:0.55;user-select:none;pointer-events:none';
+            const still = typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches;
+            for (let i = 0; i < 3; i++) {
+                const dot = document.createElement('span');
+                dot.style.cssText = 'display:inline-block;width:0.32em;height:0.32em;border-radius:50%;background:currentColor';
+                node.append(dot);
+                if (!still && typeof dot.animate === 'function') {
+                    p.anims.push(dot.animate([
+                        { opacity: 0.25, transform: 'translateY(0)' },
+                        { opacity: 1, transform: 'translateY(-0.2em)' },
+                        { opacity: 0.25, transform: 'translateY(0)' },
+                    ], { duration: 900, delay: i * 150 - 450, iterations: Infinity, easing: 'ease-in-out' }));
+                }
+            }
+            el.appendChild(node);
+            p.node = node;
+        }, this.DELAY);
+        return p;
+    },
+    hide(p) {
+        if (!p) return;
+        clearTimeout(p.timer);
+        for (const a of p.anims) { try { a.cancel(); } catch (e) { /* 忽略 */ } } // 无限循环的动画要显式取消
+        if (p.node) p.node.remove();
+    },
+};
+
+// 正在进行的翻译数量: 悬浮球据此显示转圈
+const Busy = {
+    n: 0,
+    inc() { if (this.n++ === 0) Panel.busy(true); },
+    dec() { if (this.n > 0 && --this.n === 0) Panel.busy(false); },
+};
+
 const Scanner = {
     THROTTLE: 150,
     rule: null,
@@ -1439,14 +1502,22 @@ const Scanner = {
         const enabled = GM_getValue(`enable_option:${rule.name}-${option.name}`, true);
         if (!Translator.engine || this.rule !== rule || !enabled || Translator.isDown() || current !== rawText) { release(el); return; }
         const params = { element: el, translatorName: Translator.engineName, rawText, rule, option };
+        // 请求较慢时在原文后显示「翻译中」小动画; 字幕等即时内容不显示, 避免闪烁
+        // 字幕等即时内容不计入悬浮球转圈, 否则开着 CC 字幕时悬浮球会一直转
+        const pending = option.eager || option.noPending ? null : Pending.show(el);
+        const track = !option.eager;
+        if (track) Busy.inc();
+        const settle = () => { Pending.hide(pending); if (track) Busy.dec(); };
         // 成功/失败分开处理: 插入译文时的异常不能被当成翻译失败(否则会重复插入一段报错)
         Translator.translate(text).then(result => {
+            settle(); // 先移除动画, 替换模式下才不会把它当成原文保存
             if (!el.isConnected) return;
             if (!Translator.engine) { release(el); return; } // 请求途中翻译被关闭: 不再插入译文
             params.text = result.text;
             params.translatorName = result.engine; // 显示实际完成翻译的引擎
             try { option.textSetter(params); } catch (err) { console.warn('[翻译机] 插入译文失败', err); }
         }, err => {
+            settle();
             if (!el.isConnected) return;
             // 冷却或关闭翻译导致的失败: 静默撤销标记, 冷却结束后自动重试; 每个元素最多静默 2 次, 之后才显示报错
             const tries = silentRetries.get(el) || 0;
@@ -1561,9 +1632,24 @@ select{font:inherit;font-size:13px;color:var(--fg);background:var(--soft);border
 .foot{display:flex;gap:8px;padding:10px 16px 14px;border-top:1px solid var(--line)}
 .btn{flex:1;font:inherit;font-size:13px;padding:6px 0;border-radius:8px;border:1px solid var(--line);background:var(--soft);color:var(--fg);cursor:pointer}
 .btn:hover{border-color:var(--accent);color:var(--accent)}
-.ball{z-index:9999;height:34px;width:34px;background:#fff;position:fixed;border:1px solid rgba(0,0,0,.2);border-radius:50%;color:#1f2328;display:flex;align-items:center;justify-content:center;
- cursor:pointer;font:15px system-ui,sans-serif;user-select:none;touch-action:none;visibility:visible;box-shadow:0 2px 6px rgba(0,0,0,.15);
- white-space:nowrap;letter-spacing:normal;text-shadow:none;text-transform:none;direction:ltr;font-style:normal;text-indent:0}
+.ball{z-index:9999;position:fixed;width:32px;height:32px;box-sizing:border-box;border-radius:50%;display:flex;align-items:center;justify-content:center;
+ background:linear-gradient(135deg,#5b9bff,#2563eb);color:#fff;box-shadow:0 2px 8px rgba(37,99,235,.35),inset 0 0 0 1px rgba(255,255,255,.35);
+ opacity:.6;transition:opacity .2s,transform .2s;cursor:pointer;user-select:none;touch-action:none;visibility:visible;
+ font:600 14px/1 system-ui,sans-serif;white-space:nowrap;letter-spacing:normal;text-shadow:none;text-transform:none;direction:ltr;font-style:normal;text-indent:0}
+.ball svg{width:18px;height:18px;display:block;pointer-events:none}
+.ball::after{content:"";position:absolute;inset:-4px;border-radius:50%;border:2px solid transparent;pointer-events:none}
+.ball:hover{opacity:1;transform:scale(1.08)}
+.ball.busy,.ball[data-state=auto],.ball[data-state=down]{opacity:1}
+.ball[data-state=off]{background:linear-gradient(135deg,#a1a1aa,#71717a);box-shadow:0 2px 6px rgba(0,0,0,.2)}
+.ball[data-state=auto]::after{border-color:#f59e0b}
+.ball[data-state=down]::after{border-color:#ef4444}
+.ball.busy::after{border-color:rgba(37,99,235,.2);border-top-color:#2563eb;animation:spin .8s linear infinite}
+.ball[data-state=auto].busy::after{border-color:rgba(245,158,11,.25);border-top-color:#f59e0b}
+.ball[data-state=down].busy::after{border-color:rgba(239,68,68,.25);border-top-color:#ef4444}
+@keyframes spin{to{transform:rotate(360deg)}}
+@media (prefers-color-scheme:dark){.ball{box-shadow:0 2px 10px rgba(0,0,0,.5),inset 0 0 0 1px rgba(255,255,255,.15)}.ball.busy::after{border-color:rgba(91,155,255,.2);border-top-color:#5b9bff}}
+@media (prefers-reduced-motion:reduce){.ball{transition:none}.ball:hover{transform:none}.ball.busy::after{animation:none;border-color:#2563eb}
+ .ball[data-state=auto].busy::after{border-color:#f59e0b}.ball[data-state=down].busy::after{border-color:#ef4444}}
 `;
 
 // 优先用可构造样式表(不受页面 CSP 的 style-src 限制), 不支持时退回 style 元素
@@ -1752,12 +1838,20 @@ function initPanel() {
         close();
     }, true);
 
+    // 悬浮球图标(Material「translate」图标), 用 createElementNS 构建, 不使用 innerHTML
+    const SVG_NS = 'http://www.w3.org/2000/svg';
+    const icon = document.createElementNS(SVG_NS, 'svg');
+    icon.setAttribute('viewBox', '0 0 24 24');
+    icon.setAttribute('aria-hidden', 'true');
+    const iconPath = document.createElementNS(SVG_NS, 'path');
+    iconPath.setAttribute('fill', 'currentColor');
+    iconPath.setAttribute('d', 'M12.87 15.07l-2.54-2.51.03-.03A17.52 17.52 0 0 0 14.07 6H17V4h-7V2H8v2H1v1.99h11.17C11.5 7.92 10.44 9.75 9 11.35 8.07 10.32 7.3 9.19 6.69 8h-2c.73 1.63 1.73 3.17 2.98 4.56l-5.09 5.02L4 19l5-5 3.11 3.11.76-2.04zM18.5 10h-2L12 22h2l1.12-3h4.75L21 22h2l-4.5-12zm-2.62 7l1.62-4.33L19.12 17h-3.24z');
+    icon.append(iconPath);
     const ball = h('div', {
         className: 'ball',
         title: '翻译机控制面板（可拖动）',
-        textContent: '译',
         style: `right:${GM_getValue('position_right', '9px')};top:${GM_getValue('position_top', '9px')};`,
-    });
+    }, icon);
     // Pointer Events 统一处理鼠标与触摸拖动
     let drag = null;
     ball.addEventListener('pointerdown', e => {
@@ -1790,6 +1884,7 @@ function initPanel() {
     shadow.append(mask, ball);
     Object.assign(Panel, { ball, mask, status, statusText, repaint: () => painters.forEach(p => p()) });
     document.addEventListener('fullscreenchange', () => Panel.sync());
+    if (Busy.n) Panel.busy(true); // 悬浮球创建时已有翻译在进行
     Panel.sync();
 }
 
@@ -1799,6 +1894,15 @@ const Panel = {
     mask: null,
     status: null,
     statusText: null,
+    busyTimer: null,
+    // 有翻译在进行时悬浮球外圈转动: 超过 300ms 才开始转(命中缓存不转), 结束后稍等再停, 避免连续请求时闪烁
+    busy(on) {
+        if (!IS_TOP || !this.ball) return;
+        clearTimeout(this.busyTimer);
+        const ball = this.ball;
+        this.busyTimer = on ? setTimeout(() => ball.classList.add('busy'), 300)
+            : setTimeout(() => ball.classList.remove('busy'), 400);
+    },
     // withPosition: 只在设置变更时同步位置, 避免拖动途中被状态刷新拉回原位
     sync(withPosition = false) {
         if (!IS_TOP || !this.ball) return;
@@ -1820,8 +1924,7 @@ const Panel = {
             : down ? (T.downErr && T.downErr.message) || '翻译暂停中'
             : auto ? `当前引擎：${T.engineName}（「${T.preferred}」不可用，已自动切换）`
             : `当前引擎：${T.engineName}${siteEngine ? '（本站单独设置）' : ''}`;
-        this.ball.style.borderColor = down ? '#e33' : auto ? '#e90' : 'rgba(0,0,0,0.2)';
-        this.ball.style.borderWidth = down || auto ? '2px' : '1px';
+        this.ball.dataset.state = !T.preferred ? 'off' : down ? 'down' : auto ? 'auto' : 'ok'; // 外圈颜色: 橙=已自动切换, 红=暂停
         this.ball.title = '翻译机控制面板（可拖动）\n' + msg;
         if (this.status) {
             this.status.dataset.state = !T.preferred ? 'off' : down ? 'down' : auto ? 'auto' : 'ok';
