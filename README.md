@@ -81,10 +81,10 @@ https://raw.githubusercontent.com/LINKKDON/scripts/main/userscripts/translator.u
 
 ### 支持的网站
 
-- 社交：X（Twitter）、Facebook、Instagram、Threads、TikTok、Bluesky、Quora、5ch、Discord、Telegram Web。
+- 社交：X（Twitter）、Facebook、Instagram、Threads、TikTok、Bluesky、Quora、5ch（5ch.net / 5ch.io）、Discord、Telegram Web。
 - 视频与直播：YouTube（视频标题，首页/搜索/频道/观看页右侧推荐的列表标题，评论、直播聊天）、Twitch 聊天。
 - 社区：Reddit（新版与 old.reddit）、Hacker News、GitHub（Issue/PR/Discussion 标题与正文、评论、README）。
-- 游戏：Steam 商店（简介、关于此游戏、近期活动与公告及点开后的活动详情、用户评测）、Steam 新闻页（「查看所有更新」与单篇新闻）、Steam 社区（评测、创意工坊标题/浏览页列表标题/描述/留言、讨论帖）、Nexus Mods（模组标题/列表标题/简介/描述/评论、论坛帖子）。长篇正文（Steam「关于此游戏」、活动详情与新闻、创意工坊描述、讨论帖与单篇评测，Nexus 模组描述与简介、论坛帖子，Reddit 帖子、Hacker News 正文、Quora 回答，GitHub 正文与 README，YouTube 移动版视频简介）按段落翻译，每段译文紧跟在该段下方，不再把整篇译文堆在最底下；评测里的「评测者的 PC 配置」不翻译。
+- 游戏：Steam 商店（简介、关于此游戏、近期活动与公告及点开后的活动详情、用户评测）、Steam 新闻页（「查看所有更新」与单篇新闻）、Steam 社区（评测、创意工坊标题/浏览页列表标题/描述/留言、讨论帖）、Nexus Mods（模组标题/列表标题/简介/描述/评论、论坛帖子）。长篇正文（Steam「关于此游戏」、活动详情与新闻、创意工坊描述、讨论帖与回复、单篇评测，Nexus 模组描述与简介、论坛帖子，Reddit 帖子与评论、Hacker News 正文与评论、Quora 回答，GitHub 正文与 README，YouTube 移动版视频简介）按段落翻译，每段译文紧跟在该段下方，不再把整篇译文堆在最底下，代码块不翻译；评测里的「评测者的 PC 配置」不翻译。
 - 列表里的标题译文显示在标题下方（较小字号，自动换行，最多 3 行，超出部分省略，悬停看完整译文），不会撑乱卡片；卡片被网站复用成别的内容时会自动换成新标题的译文。
 - 「翻译标题」开关：控制面板的全局设置和「当前网站」里都可以关闭，关闭后视频/帖子/模组标题和各类列表标题都不翻译，正文和评论照常翻译。
 

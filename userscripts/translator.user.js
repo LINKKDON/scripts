@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         翻译机（修复版）
 // @namespace    http://tampermonkey.net/
-// @version      1.13.0
+// @version      1.13.1
 // @description  将常用社交网站的内容翻译为中文，直接请求翻译服务，不经过中间服务器；也可接入自己的大语言模型（LLM，OpenAI 兼容接口）。基于 HolynnChen「翻译机」0.99 修复重构。
 // @author       HolynnChen（原作者）
 // @homepageURL  https://github.com/LINKKDON/scripts
@@ -14,6 +14,7 @@
 // @match        *://*.facebook.com/*
 // @match        *://*.reddit.com/*
 // @match        *://*.5ch.net/*
+// @match        *://*.5ch.io/*
 // @match        *://*.discord.com/*
 // @match        *://*.telegram.org/*
 // @match        *://*.quora.com/*
@@ -1313,8 +1314,8 @@ const BLOCK_TAGS = new Set(['DIV', 'P', 'UL', 'OL', 'LI', 'H1', 'H2', 'H3', 'H4'
     'BLOCKQUOTE', 'PRE', 'HR', 'IMG', 'IFRAME', 'VIDEO', 'FIGURE', 'SECTION', 'ARTICLE', 'DL', 'DT', 'DD', 'DETAILS', 'SUMMARY', 'CENTER', 'FORM']);
 const BLOCK_SEL = 'div,p,ul,ol,li,h1,h2,h3,h4,h5,h6,table,blockquote,pre,dl,details,section,article,center,[role=paragraph]';
 const LEAF_SEL = 'p,li,h1,h2,h3,h4,h5,h6,dt,dd,td,th,summary,div,[role=paragraph]';
-const PARA_BOUNDARY = 'pre,script,style,noscript,textarea,.bbc_spoiler_show'; // 分段时当作边界, 不并入段落
-const PARA_SKIP = 'pre,script,style,noscript,textarea,.bbc_spoiler_show';     // 不翻译: 代码块、Nexus 剧透的「Show」按钮
+const PARA_BOUNDARY = 'pre,.bb_code,script,style,noscript,textarea,.bbc_spoiler_show'; // 分段时当作边界, 不并入段落
+const PARA_SKIP = 'pre,.bb_code,script,style,noscript,textarea,.bbc_spoiler_show'; // 不翻译: 代码块、Nexus 剧透的「Show」按钮
 const RE_SPOILER_LABEL = /^\s*Spoiler:?\s*$/i;
 const hasWords = s => /\p{L}{2}/u.test(s || '');
 const isBlankText = n => n.nodeType === 3 && !n.textContent.trim();
@@ -1362,7 +1363,8 @@ function splitParagraphs(box, depth = 0) {
         // Steam 新版的 role=paragraph 本身就是一段, 不拆(也避免改动 React 管理的节点)
         const isPara = node.getAttribute('role') === 'paragraph';
         if (!isPara && (node.querySelector(BLOCK_SEL) || hasDoubleBr(node))) { flush(); splitParagraphs(node, depth + 1); continue; }
-        if (isPara || BLOCK_TAGS.has(node.tagName)) { flush(); continue; }
+        const inlineImg = node.tagName === 'IMG' && (node.matches('.emoticon,.emoji,[class*=emoticon],[class*=emoji]') || (node.height > 0 && node.height <= 40));
+        if (isPara || (BLOCK_TAGS.has(node.tagName) && !inlineImg)) { flush(); continue; }
         group.push(node);
     }
     flush();
@@ -1435,6 +1437,8 @@ function steamEventBodies(scopeSel) {
 // 活动标题是只含文字的 a[role=button](「点赞」「分享」等按钮里还有图标); 标题旁的灰色摘要是同级的纯文字 div
 // 只取与正文同在一个活动容器里的按钮(往上 6 层内能找到正文), 新闻页的「加载更多」、筛选标签等不算
 const RE_DATE_LINE = /^(\p{L}{3,9},?\s+)?\p{L}{3,9}\s+\d{1,2}(,\s*\d{4})?(\s*@.*)?$/u;
+// 栏目标题行: 「XX 的更多活动」(.EventSectionTitle) 与同一行的「查看全部」按钮
+const isSectionHeader = a => !!(a.parentElement && a.parentElement.querySelector(':scope > .EventSectionTitle'));
 function nearEventBody(a) {
     let p = a.parentElement;
     for (let i = 0; i < 6 && p; i++, p = p.parentElement) if (p.querySelector('[role=paragraph],[class*="BB_"]')) return true;
@@ -1446,7 +1450,7 @@ function steamEventTitles(scopeSel) {
         const out = new Set();
         for (const scope of document.querySelectorAll(scopeSel)) {
             for (const a of scope.querySelectorAll('a[role=button]')) {
-                if (ownTextOf(a).length < 4 || !textOnly(a) || a.closest('#global_header,.responsive_header,#footer') || !nearEventBody(a)) continue;
+                if (ownTextOf(a).length < 4 || !textOnly(a) || a.closest('#global_header,.responsive_header,#footer') || !nearEventBody(a) || isSectionHeader(a)) continue;
                 const subs = Array.from(a.parentElement ? a.parentElement.children : [])
                     .filter(d => d !== a && d.tagName === 'DIV' && ownTextOf(d).length >= 20 && textOnly(d) && !RE_DATE_LINE.test(ownTextOf(d)));
                 for (const el of [a, ...subs]) if (!el.dataset[MARK] && !claimed.has(el) && !isOwnNode(el)) out.add(el);
@@ -1456,6 +1460,56 @@ function steamEventTitles(scopeSel) {
     };
 }
 const STEAM_MODAL = '.FullModalOverlay .ModalOverlayContent.active';
+// 请求期间标题被原地改成另一篇: 丢弃旧译文, 由下次扫描按新标题重新翻译
+function steamTitleSetter(options) {
+    const norm = t => String(t || '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
+    if (norm(ownTextOf(options.element)) !== norm(options.rawText)) return;
+    baseTextSetter(options);
+}
+function steamNewsPageTitle() {
+    const norm = t => String(t || '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
+    const free = el => !el.dataset[MARK] && !claimed.has(el) && !isOwnNode(el);
+    const clear = el => { for (const n of el.querySelectorAll(':scope > .' + NODE_CLASS)) n.remove(); release(el); };
+    let found = null, missUrl = '', missSince = 0;
+    return () => {
+        if (!/\/news\/app\/\d+\/view\//.test(location.pathname)) { missUrl = ''; return []; } // 离开新闻页: 回来时重新计时
+        // 网页标题是「游戏名 - 新闻标题 - Steam 新闻」; 游戏名本身可能带「 - 」, 所以把每个后缀都当候选
+        const parts = document.title.split(' - ');
+        if (parts.length > 2 && /steam/i.test(parts[parts.length - 1])) parts.pop();
+        const wants = new Set();
+        for (let k = 1; k < parts.length; k++) { const w = norm(parts.slice(k).join(' - ')); if (w.length >= 4) wants.add(w); }
+        if (!wants.size) return [];
+        // 已找到: 只比较文字(不比较网址, 改 hash/query 不重译), 不再遍历整页
+        if (found && found.isConnected) {
+            const cur = norm(ownTextOf(found));
+            if (wants.has(cur)) {
+                if (found.dataset[MARK] && found.dataset.translateSrc !== cur) clear(found); // 节点被原地改成另一篇的标题: 旧译文作废
+                found.dataset.translateSrc = cur;
+                return free(found) ? [found] : []; // 被撤销标记(冷却、关闭后重开)时重新交给扫描器
+            }
+            if (found.dataset[MARK]) clear(found); // 站内跳到另一篇: 清掉上一篇的译文再重新找
+        }
+        if (found) { missUrl = location.href; missSince = Date.now(); } // 已找到的标题失效(重渲染、站内跳转): 重新计时查找
+        found = null;
+        // 找不到时最多找 20 秒(页面加载期间), 之后同一页面不再遍历整页
+        if (missUrl !== location.href) { missUrl = location.href; missSince = Date.now(); }
+        if (Date.now() - missSince > 20000) return [];
+        const bodies = steamEventBodies('body')(); // 正文里的小标题(如「Patch Notes」)不算
+        let best = null, bestLen = 0;
+        for (const el of document.querySelectorAll('div')) {
+            if (el.querySelector(':scope > :not(.' + NODE_CLASS + ')')) continue; // 只要纯文字 div
+            const t = norm(ownTextOf(el));
+            if (t.length <= bestLen || !wants.has(t)) continue;
+            if (!el.getClientRects().length || el.closest('.OtherEventsCtn,#global_header,.responsive_header,#footer')) continue; // 跳过隐藏副本
+            if (bodies.some(b => b.contains(el))) continue;
+            best = el; bestLen = t.length;
+        }
+        if (!best) return [];
+        found = best;
+        best.dataset.translateSrc = norm(ownTextOf(best));
+        return free(best) ? [best] : [];
+    };
+}
 
 
 // Steam 评测里的「评测者的 PC 配置」(系统/CPU/显卡/内存)不翻译:
@@ -1619,7 +1673,7 @@ const rules = [
     },
     {
         name: 'youtube 社区',
-        matcher: /^https:\/\/(www|m)\.youtube\.com\/(.*?\/community|post)/,
+        matcher: /^https:\/\/(www|m)\.youtube\.com\/(.*?\/(community|posts)(\/|\?|$)|post\/)/,
         options: [
             { name: '评论区', selector: baseSelector('#post #content #content-text,#comment #content #content-text,#replies #content #content-text'), textGetter: baseTextGetter, textSetter: expandSetter },
         ],
@@ -1632,7 +1686,7 @@ const rules = [
             { name: '视频标题', selector: ytTitleSelector, textGetter: ytTitleText, textSetter: ytTitleSetter, compact: true, small: true, noReplace: true, title: true },
             { name: '列表与侧栏标题', selector: listTitleSelector(YT_LIST_TITLES), textGetter: listTitleText, textSetter: listTitleSetter(ytListPlace), noReplace: true, noPending: true, title: true },
             { name: '评论区', selector: baseSelector('#content>#content-text'), textGetter: baseTextGetter, textSetter: expandSetter },
-            { name: '视频简介', selector: baseSelector('#content>#description>.content,.ytd-text-inline-expander>.yt-core-attributed-string'), textGetter: baseTextGetter, textSetter: expandSetter },
+            { name: '视频简介', selector: baseSelector('#expanded>.ytd-text-inline-expander>.yt-core-attributed-string,#description-inline-expander #expanded>yt-attributed-string>.ytAttributedStringHost'), textGetter: baseTextGetter, textSetter: expandSetter, noReplace: true },
         ],
     },
     {
@@ -1657,7 +1711,7 @@ const rules = [
         options: [
             { name: '帖子标题', selector: baseSelector('.thing.link p.title'), textGetter: firstLinkText('a.title'), textSetter: baseTextSetter, compact: true, noReplace: true, title: true },
             { name: '帖子内容', selector: longTextSelector('.thing.link .usertext-body > div.md'), textGetter: baseTextGetter, textSetter: baseTextSetter },
-            { name: '评论区', selector: baseSelector('.thing.comment .usertext-body > div.md'), textGetter: baseTextGetter, textSetter: baseTextSetter },
+            { name: '评论区', selector: longTextSelector('.thing.comment .usertext-body > div.md'), textGetter: baseTextGetter, textSetter: baseTextSetter },
         ],
     },
     {
@@ -1668,20 +1722,20 @@ const rules = [
             { name: '帖子标题', selector: baseSelector('*[slot=title][id|=post-title]'), textGetter: baseTextGetter, textSetter: baseTextSetter, compact: true, noReplace: true, title: true },
             { name: '帖子内容', selector: longTextSelector('div[slot=text-body]>div>div[id*=-post-rtjson-content]', { wrap: false }), textGetter: baseTextGetter, textSetter: baseTextSetter },
             // 评论外层 #t1_xxx-comment-rtjson-content 包着内层 #t1_xxx-post-rtjson-content, 只取外层避免重复翻译
-            { name: '评论区', selector: baseSelector('div[slot=comment][id$=-comment-rtjson-content]'), textGetter: baseTextGetter, textSetter: baseTextSetter },
+            { name: '评论区', selector: longTextSelector('div[slot=comment][id$=-comment-rtjson-content]', { wrap: false }), textGetter: baseTextGetter, textSetter: baseTextSetter },
         ],
     },
     {
         name: '5ch评论',
-        matcher: /^https?:\/\/([a-zA-Z0-9-]+\.)*5ch\.net\/.*/,
+        matcher: /^https?:\/\/([a-zA-Z0-9-]+\.)*5ch\.(net|io)\/.*/,
         options: [
-            { name: '标题', selector: baseSelector('.post>.post-content,#threadtitle,.thread_title'), textGetter: baseTextGetter, textSetter: baseTextSetter },
-            { name: '内容', selector: baseSelector('.threadview_response_body'), textGetter: baseTextGetter, textSetter: baseTextSetter },
+            { name: '标题', selector: baseSelector('#threadtitle,.thread_title'), textGetter: baseTextGetter, textSetter: baseTextSetter, compact: true, title: true },
+            { name: '内容', selector: baseSelector('.threadview_response_body,.post>.post-content'), textGetter: baseTextGetter, textSetter: baseTextSetter },
         ],
     },
     {
         name: 'discord聊天',
-        matcher: /^https:\/\/discord\.com\/.+/,
+        matcher: /^https:\/\/((ptb|canary)\.)?discord\.com\/.+/,
         options: [
             { name: '聊天内容', selector: baseSelector('div[class*=messageContent]'), textGetter: baseTextGetter, textSetter: baseTextSetter },
         ],
@@ -1774,7 +1828,7 @@ const rules = [
         options: [
             { name: '标题', selector: baseSelector('span.titleline'), textGetter: firstLinkText(':scope > a'), textSetter: baseTextSetter, compact: true, noReplace: true, title: true },
             { name: '正文', selector: longTextSelector('.toptext'), textGetter: baseTextGetter, textSetter: baseTextSetter },
-            { name: '评论', selector: baseSelector('.commtext'), textGetter: baseTextGetter, textSetter: baseTextSetter },
+            { name: '评论', selector: longTextSelector('.commtext'), textGetter: baseTextGetter, textSetter: baseTextSetter },
         ],
     },
     {
@@ -1806,7 +1860,7 @@ const rules = [
         name: 'steam新闻',
         matcher: /^https:\/\/store\.steampowered\.com\/news\//,
         options: [
-            { name: '新闻标题', selector: steamEventTitles('body'), textGetter: baseTextGetter, textSetter: baseTextSetter, compact: true, noReplace: true, title: true },
+            { name: '新闻标题', selector: unionSelector(steamEventTitles('body'), steamNewsPageTitle()), textGetter: baseTextGetter, textSetter: steamTitleSetter, compact: true, noReplace: true, title: true },
             { name: '新闻正文', selector: paragraphSelector(steamEventBodies('body'), null, { wrap: false }), textGetter: baseTextGetter, textSetter: baseTextSetter, noReplace: true },
         ],
     },
@@ -1820,7 +1874,7 @@ const rules = [
             // 模组描述与指南简介都是 #highlightContent; 指南各小节是 .subSectionDesc
             { name: '创意工坊描述', selector: paragraphSelector('.workshopItemDescription,#highlightContent,.subSectionDesc'), textGetter: baseTextGetter, textSetter: baseTextSetter },
             { name: '讨论标题', selector: baseSelector('.forum_op .topic'), textGetter: baseTextGetter, textSetter: baseTextSetter, compact: true, title: true },
-            { name: '留言与讨论', selector: unionSelector(baseSelector('.commentthread_comment_text'), longTextSelector('.forum_op .content')), textGetter: baseTextGetter, textSetter: baseTextSetter },
+            { name: '留言与讨论', selector: unionSelector(longTextSelector('.commentthread_comment_text'), longTextSelector('.forum_op .content')), textGetter: baseTextGetter, textSetter: baseTextSetter },
         ],
     },
     {
