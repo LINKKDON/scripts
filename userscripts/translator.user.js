@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         翻译机（修复版）
 // @namespace    http://tampermonkey.net/
-// @version      1.6.0
+// @version      1.6.1
 // @description  将常用社交网站的内容翻译为中文，直接请求翻译服务，不经过中间服务器。基于 HolynnChen「翻译机」0.99 修复重构。
 // @author       HolynnChen（原作者）
 // @homepageURL  https://github.com/LINKKDON/scripts
@@ -1151,6 +1151,16 @@ function dropListTitle(el) {
     if (n) n.remove();
     listTrans.delete(el);
 }
+// 标题文字的实际颜色: 译文放在标题元素外面, 继承到的是外层容器的颜色,
+// YouTube 深色模式只给标题文字本身设了浅色, 外层仍是深色, 译文会几乎看不见
+function textColorOf(el) {
+    try {
+        const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+        let n;
+        while ((n = walker.nextNode())) if (n.textContent.trim() && n.parentElement) return getComputedStyle(n.parentElement).color;
+        return getComputedStyle(el).color;
+    } catch (e) { return ''; }
+}
 function listTitleSelector(sel, filter = null) {
     // cleanOnly: 选项关闭时只做复用检测与清理, 不跑过滤函数、不写属性、不返回元素
     const fn = (cleanOnly = false) => {
@@ -1184,6 +1194,8 @@ function listTitleSetter(place) {
         span.className = NODE_CLASS;
         span.dataset[MARK] = 'processed';
         span.style.cssText = 'display:block;font-size:0.82em;font-weight:normal;font-style:normal;line-height:1.4;margin-top:0.1em;opacity:0.72;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:100%';
+        const color = textColorOf(element);
+        if (color) span.style.color = color;
         if (optionSetting('show_info', rule, option)) span.append(engineBadge(translatorName));
         if (error) {
             span.append('翻译出错（点击重试）');
