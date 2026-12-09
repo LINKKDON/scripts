@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         翻译机（修复版）
 // @namespace    http://tampermonkey.net/
-// @version      1.10.0
+// @version      1.11.0
 // @description  将常用社交网站的内容翻译为中文，直接请求翻译服务，不经过中间服务器；也可接入自己的 AI 模型（OpenAI 兼容接口）。基于 HolynnChen「翻译机」0.99 修复重构。
 // @author       HolynnChen（原作者）
 // @homepageURL  https://github.com/LINKKDON/scripts
@@ -477,6 +477,34 @@ async function aiProbe(cfg) {
     return { ms: Date.now() - t1, text };
 }
 
+// 模型名模糊匹配: 按空格分词, 每个词先找连续子串, 找不到再按字符顺序匹配(gpt4o 能匹配 gpt-4o-mini); 连续命中、词首命中得分更高
+function aiFuzzy(name, query) {
+    const n = String(name).toLowerCase();
+    const hits = [];
+    let score = 0;
+    for (const tok of String(query).toLowerCase().split(/\s+/).filter(Boolean)) {
+        const at = n.indexOf(tok);
+        if (at >= 0) {
+            for (let i = 0; i < tok.length; i++) hits.push(at + i);
+            score += 100 + tok.length * 10 - Math.min(at, 30) + (at === 0 || /[-_/.:]/.test(n[at - 1]) ? 20 : 0);
+            continue;
+        }
+        let pos = -1, prev = -2, s = 0;
+        for (const ch of tok) {
+            const j = n.indexOf(ch, pos + 1);
+            if (j < 0) return null;
+            s += j === prev + 1 ? 6 : j === 0 || /[-_/.:]/.test(n[j - 1]) ? 4 : 1;
+            hits.push(j);
+            prev = pos = j;
+        }
+        score += s;
+    }
+    return { name, hits, score: score - n.length * 0.1 };
+}
+function aiFuzzyFilter(names, query) {
+    return names.map(n => aiFuzzy(n, query)).filter(Boolean).sort((a, b) => b.score - a.score || a.name.localeCompare(b.name));
+}
+
 const ENGINES = {
     '必应翻译': defineEngine({
         maxChars: 1000,
@@ -712,9 +740,13 @@ function resolveEngineName(rule = null) {
     }
     let choice = GM_getValue('translate_choice', DEFAULT_ENGINE);
     if (choice !== OFF_ENGINE && !ENGINES[choice]) {
-        const next = ENGINE_MIGRATION[choice] || DEFAULT_ENGINE;
-        console.log(`[翻译机] 引擎「${choice}」已失效，自动切换为「${next}」`);
-        GM_setValue('translate_choice', next);
+        // 只迁移已知被移除的引擎; 不认识的名字可能是更新版本的脚本(其他标签页已升级)设置的, 本页临时用默认引擎, 不改写保存的选择
+        const known = Object.prototype.hasOwnProperty.call(ENGINE_MIGRATION, choice);
+        const next = known ? ENGINE_MIGRATION[choice] : DEFAULT_ENGINE;
+        if (known) {
+            console.log(`[翻译机] 引擎「${choice}」已失效，自动切换为「${next}」`);
+            GM_setValue('translate_choice', next);
+        } else console.warn(`[翻译机] 不认识的引擎「${choice}」（可能由更新版本的脚本设置），本页暂用「${next}」，刷新页面即可更新脚本`);
         choice = next;
     }
     return choice;
@@ -1005,6 +1037,21 @@ const SITE_OF = {
 };
 function siteOf(rule) { return rule ? SITE_OF[rule.name] || rule.name : ''; }
 function siteKey(key, rule) { return `site_setting:${key}:${siteOf(rule)}`; }
+// 面板里显示的网站名和规则名(存储键仍用原名, 不影响已保存的设置)
+const SITE_LABEL = {
+    'facebook通用': 'Facebook', '5ch评论': '5ch', 'discord聊天': 'Discord', 'quora通用': 'Quora', 'tiktok评论': 'TikTok',
+    'instagram评论': 'Instagram', threads: 'Threads', github: 'GitHub', bsky: 'Bluesky', 'hacker news': 'Hacker News', 'twitch聊天': 'Twitch',
+};
+const RULE_LABEL = {
+    '推特通用': 'twitter.com', 'x通用': 'x.com',
+    'youtube 直播聊天': '直播聊天', 'youtube 短视频': 'Shorts 短视频', 'youtube 社区': '社区帖子', 'youtube pc通用': '桌面版', 'youtube mobile通用': '移动版',
+    'reddit旧版': '旧版 old.reddit', 'reddit通用': '新版',
+    'telegram聊天新': '新版网页', 'telegram聊天': '旧版网页',
+    'steam商店评测': '商店', 'steam社区': '社区（评测 / 创意工坊 / 讨论）',
+    'nexusmods论坛': '论坛', 'nexusmods': '模组页',
+};
+function siteLabel(rule) { const s = siteOf(rule); return SITE_LABEL[s] || s; }
+function ruleLabel(rule) { return RULE_LABEL[rule.name] || rule.name; }
 
 // 设置的三级覆盖: 翻译位置 > 网站 > 全局; 未单独设置时取上一级
 function siteSetting(key, rule) {
@@ -1865,6 +1912,38 @@ select{font:inherit;font-size:13px;color:var(--fg);background:var(--soft);border
 .ai .sub{margin-top:3px}
 .ai-foot{padding:8px 0 2px}
 .ai-st{flex:1;min-width:0;word-break:break-all}
+.combo{position:relative;flex:1;min-width:0}
+.ai-menu{display:none;position:absolute;left:0;right:0;top:calc(100% + 4px);z-index:3;max-height:232px;overflow:auto;background:var(--bg);border:1px solid var(--line);border-radius:10px;box-shadow:0 10px 28px rgba(0,0,0,.18);padding:4px}
+.ai-menu.on{display:block}
+.ai-menu .it{padding:5px 8px;border-radius:6px;font-size:13px;cursor:pointer;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ai-menu .it.on{background:var(--soft);color:var(--accent)}
+.ai-menu .it.cur::after{content:" ✓";color:var(--accent)}
+.ai-menu .it b{color:var(--accent);font-weight:700}
+.ai-menu .it.custom{color:var(--muted);border-top:1px dashed var(--line);border-radius:0 0 6px 6px}
+.ai-menu .it.custom.on{color:var(--accent)}
+.ai-menu .none{padding:6px 8px;font-size:12px;color:var(--muted)}
+.tip{margin:0 0 8px}
+.tree{border:1px solid var(--line);border-radius:10px;overflow:hidden}
+.tnode.l1+.tnode.l1{border-top:1px solid var(--line)}
+.thead{display:flex;align-items:center;gap:8px;padding:8px 10px}
+.thead.fold{cursor:pointer}
+.thead.fold:hover{background:var(--soft)}
+.caret{flex:none;width:0;height:0;border-left:5px solid var(--muted);border-top:4px solid transparent;border-bottom:4px solid transparent;margin:0 3px 0 2px;transition:transform .15s}
+.caret.leaf{border-left-color:transparent}
+.tnode.open>.thead>.caret{transform:rotate(90deg)}
+.tkids{display:none;position:relative;padding:0 0 4px 16px}
+.tnode.open>.tkids{display:block}
+.tkids::before{content:"";position:absolute;left:15px;top:0;bottom:10px;border-left:1px solid var(--line)}
+.l1>.thead>.lbl{font-weight:600}
+.l2>.thead,.l3>.thead{padding:5px 10px}
+.l3>.thead>.lbl{font-size:13px}
+.cnt{font-size:12px;font-weight:400;color:var(--muted);margin-left:8px}
+.badge{display:inline-block;font-size:11px;line-height:16px;padding:0 6px;border-radius:8px;background:var(--accent);color:#fff;margin-left:8px;font-weight:500;vertical-align:1px}
+.tnode.dim>.thead>.lbl{opacity:.55}
+.tnode.dim>.tkids{opacity:.5}
+.sw.sm{width:28px;height:16px;border-radius:8px}.sw.sm::after{width:12px;height:12px}.sw.sm:checked::after{left:14px}
+.sw:indeterminate{background:var(--accent);opacity:.55}.sw:indeterminate::after{left:9px}.sw.sm:indeterminate::after{left:8px}
+@media (prefers-reduced-motion:reduce){.caret{transition:none}}
 .hint{font-size:12px;color:var(--warn);padding:2px 0 6px}
 .empty{color:var(--muted);font-size:13px;padding:18px 0;text-align:center}
 .foot{display:flex;gap:8px;padding:10px 16px 14px;border-top:1px solid var(--line)}
@@ -1923,6 +2002,7 @@ function initPanel() {
         flash = setTimeout(() => toast.classList.remove('on'), 1500);
     };
     // 设置立即生效(已翻译的内容保持不变, 新内容按新设置处理)
+    let popHook = null; // Esc 时先交给它(如收起模型下拉列表), 返回 true 表示已处理, 不关闭面板
     let painters = []; // 三态按钮的「默认·开/关」依赖上一级设置: 设置应用完成后(Settings.apply 末尾)统一重绘
     const applied = () => { Settings.scheduleApply(); say('已应用'); };
 
@@ -1972,7 +2052,10 @@ function initPanel() {
         const gmStr = k => String(GM_getValue(k, '') || '');
         const base = h('input', { className: 'inp', type: 'text', spellcheck: false, placeholder: 'https://api.openai.com/v1', value: gmStr('ai_base') });
         const key = h('input', { className: 'inp', type: 'password', autocomplete: 'new-password', placeholder: 'sk-…（本地模型可留空）', value: gmStr('apikey:ai') });
-        const model = h('select', {});
+        const model = h('input', { className: 'inp', type: 'text', spellcheck: false, autocomplete: 'off' });
+        const menu = h('div', { className: 'ai-menu' });
+        menu.addEventListener('mousedown', e => e.preventDefault()); // 点列表任何位置(含空白处、滚动条)输入框都不失焦
+        const combo = h('div', { className: 'combo' }, model, menu);
         const effort = h('select', {}, AI_EFFORTS.map(([v, label]) => h('option', { value: v, textContent: label })));
         const effortSub = h('div', { className: 'sub' });
         const warn = h('div', { className: 'hint' });
@@ -1998,16 +2081,50 @@ function initPanel() {
             if (f) fetchModels(true).then(() => { if (p) probe(); }); else if (p) probe();
         };
         const changed = () => { Translator.resetFailures(); applied(); if (onChange) onChange(); };
+        const savedModels = () => { const v = GM_getValue('ai_models', null); return Array.isArray(v) ? v : []; };
+        let items = [], act = -1;
+        const MENU_MAX = 200;
         const fillModels = () => {
-            const cur = aiCfg().model;
-            const saved = GM_getValue('ai_models', null);
-            const list = Array.isArray(saved) ? saved : [];
-            const names = cur && !list.includes(cur) ? [cur, ...list] : list;
-            model.replaceChildren(
-                h('option', { value: '', textContent: names.length ? '请选择模型' : '（填好接口地址后自动获取）' }),
-                ...names.map(n => h('option', { value: n, textContent: n })),
-                h('option', { value: '__manual', textContent: '手动输入模型名…' }));
-            model.value = cur;
+            const n = savedModels().length;
+            model.placeholder = n ? `输入可搜索 ${n} 个模型（支持模糊匹配）` : '输入模型名，或点「获取模型」';
+            if (model.getRootNode().activeElement !== model) model.value = aiCfg().model;
+            if (menu.classList.contains('on')) renderMenu();
+        };
+        const markAct = () => {
+            [...menu.children].forEach((el, i) => el.classList.toggle('on', i === act));
+            const el = menu.children[act];
+            if (el && el.scrollIntoView) el.scrollIntoView({ block: 'nearest' });
+        };
+        // 下拉列表: 输入为空或就是当前模型时列出全部; 否则模糊匹配, 末尾一项可直接使用输入的名称
+        const renderMenu = () => {
+            const q = model.value.trim(), cur = aiCfg().model, all = savedModels();
+            const query = q === cur ? '' : q;
+            const matched = query ? aiFuzzyFilter(all, query) : all.map(name => ({ name, hits: [] }));
+            items = matched.slice(0, MENU_MAX);
+            if (query && !all.includes(query)) items.push({ name: query, hits: [], custom: true });
+            act = query ? 0 : items.findIndex(it => it.name === cur);
+            const rows = items.map(it => {
+                const el = h('div', { className: 'it' + (it.custom ? ' custom' : '') + (it.name === cur ? ' cur' : ''), title: it.name });
+                if (it.custom) el.textContent = `使用输入的名称「${it.name}」`;
+                else {
+                    const hits = new Set(it.hits);
+                    for (let j = 0; j < it.name.length;) {
+                        const hit = hits.has(j);
+                        let k = j;
+                        while (k < it.name.length && hits.has(k) === hit) k++;
+                        const part = it.name.slice(j, k);
+                        el.append(hit ? h('b', { textContent: part }) : part);
+                        j = k;
+                    }
+                }
+                el.addEventListener('click', () => pick(it.name)); // 用 click 而不是按下: 触屏上滑动列表不会误选
+                return el;
+            });
+            if (!rows.length) rows.push(h('div', { className: 'none', textContent: '还没有模型列表：点「获取模型」，或直接输入模型名后按回车' }));
+            if (matched.length > MENU_MAX) rows.push(h('div', { className: 'none', textContent: `还有 ${matched.length - MENU_MAX} 个模型，继续输入以缩小范围` }));
+            menu.replaceChildren(...rows);
+            menu.classList.add('on');
+            markAct();
         };
         const fillEffort = () => {
             const c = aiCfg();
@@ -2033,9 +2150,9 @@ function initPanel() {
                 GM_setValue('ai_models', list);
                 fillModels();
                 fillEffort();
-                setSt(list.length ? `已获取 ${list.length} 个模型${c.model ? '' : '，请选择一个'}` : '接口没有返回模型，可选择「手动输入模型名」', !list.length);
+                setSt(list.length ? `已获取 ${list.length} 个模型${c.model ? '' : '，请选择一个'}` : '接口没有返回模型，可直接在模型框里输入模型名后按回车', !list.length);
             } catch (err) {
-                setSt('获取模型失败：' + errText(err) + '。可选择「手动输入模型名」', true);
+                setSt('获取模型失败：' + errText(err) + '。可直接在模型框里输入模型名后按回车', true);
             } finally { done(); }
         };
         const probe = async () => {
@@ -2065,18 +2182,36 @@ function initPanel() {
         base.addEventListener('input', updWarn);
         key.addEventListener('input', updWarn);
         key.addEventListener('change', saveConn);
-        model.addEventListener('change', () => {
-            let v = model.value;
-            if (v === '__manual') {
-                v = String(prompt('输入模型名称（如 gpt-4o-mini、deepseek-chat、qwen-plus）', aiCfg().model) || '').trim();
-                if (!v) { fillModels(); return; }
-            }
+        const closeMenu = () => { const open = menu.classList.contains('on'); menu.classList.remove('on'); return open; };
+        const commit = v => {
+            v = String(v || '').trim();
+            if (v === aiCfg().model) return;
             if (v) GM_setValue('ai_model', v); else GM_deleteValue('ai_model');
-            fillModels();
             fillEffort();
             changed();
             if (v) probe();
+        };
+        const pick = name => { closeMenu(); commit(name); model.value = aiCfg().model; model.blur(); };
+        model.addEventListener('focus', () => { setTimeout(() => { if (model.getRootNode().activeElement === model) model.select(); }, 0); renderMenu(); }); // 延后全选: 鼠标点击聚焦时 mouseup 会取消立即的 select()
+        model.addEventListener('input', renderMenu);
+        // 失焦时恢复为已保存的模型: 只有点选列表项或按回车才会更换模型, 打到一半的字不会被当成模型名
+        model.addEventListener('blur', () => { closeMenu(); model.value = aiCfg().model; });
+        model.addEventListener('keydown', e => {
+            if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+                e.preventDefault();
+                if (!menu.classList.contains('on')) renderMenu();
+                if (!items.length) return;
+                act = e.key === 'ArrowDown' ? (act + 1) % items.length : (act <= 0 ? items.length : act) - 1;
+                markAct();
+            } else if (e.key === 'Enter' && !e.isComposing) {
+                e.preventDefault();
+                const it = menu.classList.contains('on') && act >= 0 ? items[act] : null;
+                const v = it ? it.name : model.value.trim();
+                if (v) pick(v); else { closeMenu(); model.value = aiCfg().model; } // 空输入回车不删除已保存的模型
+            }
         });
+        // Esc: 正在搜索模型时只收起列表, 不关闭面板
+        popHook = () => (model.getRootNode().activeElement === model ? (model.blur(), true) : false);
         effort.addEventListener('change', () => {
             if (effort.value) GM_setValue('ai_effort', effort.value); else GM_deleteValue('ai_effort');
             fillEffort();
@@ -2089,7 +2224,7 @@ function initPanel() {
         return h('div', { className: 'sec ai' }, h('div', { className: 'sec-t', textContent: 'AI 模型翻译' }),
             field('接口地址', base),
             field('API Key', key), warn,
-            field('模型', h('div', { className: 'line' }, model, fetchBtn)),
+            field('模型', h('div', { className: 'line' }, combo, fetchBtn)),
             field('思考程度', h('div', {}, effort, effortSub)),
             h('div', { className: 'line ai-foot' }, st, testBtn));
     };
@@ -2112,7 +2247,7 @@ function initPanel() {
             applied();
         }, `跟随全局（${globalEngine}）`);
         updateHint();
-        page.append(sec(`本站设置 · ${siteOf(rule)}`,
+        page.append(sec(`本站设置 · ${siteLabel(rule)}`,
             row('翻译引擎', sel), hint,
             ...Object.entries(BASE_OPTIONS).filter(([, d]) => d.site)
                 .map(([key, def]) => row(def.declare, tri(siteKey(key, rule), () => CFG[key], '全局')))));
@@ -2120,7 +2255,7 @@ function initPanel() {
         const adv = Object.entries(BASE_OPTIONS).filter(([, d]) => d.option_enable);
         const group = rules.filter(r => siteOf(r) === siteOf(rule)).sort((a, b) => (b === rule) - (a === rule));
         for (const r of group) {
-            const title = group.length > 1 ? `翻译位置 · ${r.name}${r === rule ? '（当前页面）' : ''}` : '翻译位置';
+            const title = group.length > 1 ? `翻译位置 · ${ruleLabel(r)}${r === rule ? '（当前页面）' : ''}` : '翻译位置';
             page.append(sec(title, ...r.options.map(option => {
                 const enableKey = `enable_option:${r.name}-${option.name}`;
                 const extra = adv.map(([key, def]) => row(def.declare, tri(`option_setting:${key}:${r.name}-${option.name}`, () => siteSetting(key, r), '本站')));
@@ -2145,14 +2280,56 @@ function initPanel() {
             sec('通用', ...Object.entries(BASE_OPTIONS).map(([key, def]) => row(def.declare, sw(CFG[key], v => { GM_setValue(key, v); applied(); })))));
     };
 
-    // 网站规则: 整站开关
+    // 网站规则: 树形结构 网站 → 规则(同一网站有多条时) → 翻译位置; 网站的开关会同时开关它下面的所有规则
+    const openNodes = new Set();
+    let rulesOpened = false;
     const renderRules = () => {
         const page = pages.rules;
         page.replaceChildren();
         const active = Scanner.rule || GetActiveRule();
-        page.append(sec('启用的网站规则', ...rules.map(r => row(r.name,
-            sw(GM_getValue('enable_rule:' + r.name, true), v => { GM_setValue('enable_rule:' + r.name, v); applied(); }),
-            r === active ? '当前页面' : ''))));
+        if (!rulesOpened && active) { openNodes.add('site:' + siteOf(active)); openNodes.add('rule:' + active.name); } // 首次打开时展开当前网站
+        rulesOpened = true;
+        const ruleOn = r => GM_getValue('enable_rule:' + r.name, true) !== false;
+        const redraw = () => { applied(); renderRules(); };
+        const badge = text => h('span', { className: 'badge', textContent: text });
+        const cnt = text => h('span', { className: 'cnt', textContent: text });
+        const small = (checked, onchange) => { const s = sw(checked, onchange); s.classList.add('sm'); return s; };
+        const node = (cls, label, extra, control, kids, key) => {
+            const box = kids.length ? h('div', { className: 'tkids' }, kids) : null;
+            const el = h('div', { className: 'tnode ' + cls + (box && key && openNodes.has(key) ? ' open' : '') });
+            el.append(h('div', {
+                className: 'thead' + (box ? ' fold' : ''),
+                onclick: e => {
+                    if (!box || e.target.closest('.sw')) return; // 点开关只切换开关, 不展开/收起
+                    const open = el.classList.toggle('open');
+                    if (key) { if (open) openNodes.add(key); else openNodes.delete(key); }
+                },
+            }, h('span', { className: 'caret' + (box ? '' : ' leaf') }), h('div', { className: 'lbl' }, label, ...extra.filter(Boolean)), control));
+            if (box) el.append(box);
+            return el;
+        };
+        const optLeaf = (r, option) => {
+            const k = `enable_option:${r.name}-${option.name}`;
+            return node('l3', option.name, [option.desc ? h('div', { className: 'sub', textContent: option.desc }) : null],
+                small(GM_getValue(k, true), v => { GM_setValue(k, v); applied(); }), []);
+        };
+        const ruleNode = r => node('l2' + (ruleOn(r) ? '' : ' dim'), ruleLabel(r),
+            [r === active ? badge('当前页面') : null, cnt(`${r.options.length} 个翻译位置`)],
+            sw(ruleOn(r), v => { GM_setValue('enable_rule:' + r.name, v); redraw(); }),
+            r.options.map(o => optLeaf(r, o)), 'rule:' + r.name);
+        const groups = new Map();
+        for (const r of rules) { const s = siteOf(r); if (!groups.has(s)) groups.set(s, []); groups.get(s).push(r); }
+        const tree = h('div', { className: 'tree' });
+        for (const [s, list] of groups) {
+            const on = list.filter(ruleOn).length;
+            const single = list.length === 1;
+            const ctl = sw(on === list.length, v => { list.forEach(r => GM_setValue('enable_rule:' + r.name, v)); redraw(); });
+            ctl.indeterminate = on > 0 && on < list.length; // 部分规则开启: 点一下全部开启
+            tree.append(node('l1' + (on ? '' : ' dim'), siteLabel(list[0]),
+                [active && siteOf(active) === s ? badge('当前网站') : null, cnt(single ? `${list[0].options.length} 个翻译位置` : `${list.length} 条规则`)],
+                ctl, single ? list[0].options.map(o => optLeaf(list[0], o)) : list.map(ruleNode), 'site:' + s));
+        }
+        page.append(h('div', { className: 'sub tip', textContent: '点击网站展开查看规则和翻译位置；关闭网站会同时关闭它下面的所有规则。' }), tree);
     };
 
     const renderers = { site: renderSite, global: renderGlobal, rules: renderRules };
@@ -2205,6 +2382,7 @@ function initPanel() {
         if (e.key !== 'Escape' || mask.style.display !== 'flex') return;
         e.stopImmediatePropagation();
         e.preventDefault();
+        if (popHook && popHook()) return;
         close();
     }, true);
     // 在面板输入框里打字时, 按键不传给页面(避免触发 YouTube 等网站的快捷键); 文字输入是默认行为, 不受影响
@@ -2380,7 +2558,7 @@ async function bootstrap() {
     await Cache.init();
     // 清理已移除功能留下的设置: v1.7–1.8 双语字幕, v1.10 移除的 DeepL / Azure / Google Cloud API Key
     for (const k of ['yt_sub_style', 'yt_sub_pos', 'yt_sub_size', 'enable_option:youtube pc通用-CC字幕', 'apikey:deepl', 'apikey:azure', 'apikey:azure_region', 'apikey:gcloud']) { try { GM_deleteValue(k); } catch (e) { /* 忽略 */ } }
-    for (const r of rules) { const k = siteKey('translate_choice', r); const v = GM_getValue(k, ''); if (v && v !== OFF_ENGINE && !ENGINES[v]) { try { GM_deleteValue(k); } catch (e) { /* 忽略 */ } } }
+    for (const r of rules) { const k = siteKey('translate_choice', r); const v = GM_getValue(k, ''); if (v && Object.prototype.hasOwnProperty.call(ENGINE_MIGRATION, v)) { try { GM_deleteValue(k); } catch (e) { /* 忽略 */ } } }
     const name = resolveEngineName(GetActiveRule());
     Translator.use(name === OFF_ENGINE ? null : name);
     // 始终启动: 全局或本站关闭时也要监听站内跳转, 跳到单独开启了翻译的网站/页面后才能开始翻译
