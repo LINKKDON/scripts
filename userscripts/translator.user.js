@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         翻译机（修复版）
 // @namespace    http://tampermonkey.net/
-// @version      1.9.0
-// @description  将常用社交网站的内容翻译为中文，直接请求翻译服务，不经过中间服务器。基于 HolynnChen「翻译机」0.99 修复重构。
+// @version      1.10.0
+// @description  将常用社交网站的内容翻译为中文，直接请求翻译服务，不经过中间服务器；也可接入自己的 AI 模型（OpenAI 兼容接口）。基于 HolynnChen「翻译机」0.99 修复重构。
 // @author       HolynnChen（原作者）
 // @homepageURL  https://github.com/LINKKDON/scripts
 // @supportURL   https://github.com/LINKKDON/scripts/issues
@@ -35,10 +35,7 @@
 // @connect      clients5.google.com
 // @connect      m.youdao.com
 // @connect      api.interpreter.caiyunai.com
-// @connect      api-free.deepl.com
-// @connect      api.deepl.com
-// @connect      api.cognitive.microsofttranslator.com
-// @connect      translation.googleapis.com
+// @connect      *
 // @grant        GM_xmlhttpRequest
 // @grant        GM_setValue
 // @grant        GM_getValue
@@ -89,7 +86,7 @@ class TranslateError extends Error {
     }
 }
 
-const HTTP_HINT = { 400: '请求无效', 401: '认证失败', 403: '访问被拒绝', 429: '请求过于频繁', 456: '额度已用完' };
+const HTTP_HINT = { 400: '请求无效', 401: '认证失败', 403: '访问被拒绝', 404: '地址不存在', 429: '请求过于频繁', 456: '额度已用完' };
 
 function request(details) {
     return new Promise((resolve, reject) => {
@@ -99,7 +96,9 @@ function request(details) {
             onload: res => {
                 if (res.status >= 200 && res.status < 300) return resolve(res);
                 const hint = HTTP_HINT[res.status] ? `（${HTTP_HINT[res.status]}）` : '';
-                reject(new TranslateError(`HTTP ${res.status}${hint}`, { status: res.status })); // 是否致命由引擎决定(见 markFatalForKeyed)
+                const err = new TranslateError(`HTTP ${res.status}${hint}`, { status: res.status }); // 是否致命由引擎决定(见 markFatalForKeyed)
+                try { err.body = typeof res.responseText === 'string' ? res.responseText.slice(0, 4000) : ''; } catch (e) { /* 忽略 */ }
+                reject(err);
             },
             onerror: () => reject(new TranslateError('网络错误')),
             ontimeout: () => reject(new TranslateError('请求超时')),
@@ -340,13 +339,143 @@ function defineEngine(engine) {
     return engine;
 }
 
-function apiKey(name, label) {
-    const key = String(GM_getValue('apikey:' + name, '') || '').trim();
-    if (!key) throw new TranslateError(`未配置 ${label} API Key，请在油猴菜单「设置 API Key」中填写`, { fatal: true });
-    return key;
-}
-
 function formBody(obj) { return new URLSearchParams(obj).toString(); }
+
+/* ---------- AI 模型翻译(OpenAI 兼容的 Chat Completions 接口) ---------- */
+const AI_ENGINE = 'AI翻译';
+// 思考程度: 「默认」不发送该参数, 由模型自己决定; 翻译一般用「最少/低」就够, 更快也更省
+const AI_EFFORTS = [['', '默认（不指定）'], ['minimal', '最少'], ['low', '低'], ['medium', '中'], ['high', '高']];
+// 模型列表里明显不是对话模型的(向量、语音、绘图等)不显示
+const AI_NON_CHAT = /embed|whisper|tts|dall-?e|moderation|transcri|rerank|realtime|speech|sora|audio|imagen|gpt-image/i;
+const AI_PROMPT = '你是专业的翻译引擎。把用户发来的内容翻译成简体中文。只输出译文，不要解释，不要加引号或前缀；保留原文的换行、URL、@用户名、#话题、代码、表情符号和数字；没有通用中文译名的专有名词（人名、游戏名、模组名、品牌）保留原文；原文已经是中文时原样输出。';
+const aiBatchPrompt = texts => `下面是一个 JSON 字符串数组，共 ${texts.length} 项。逐项翻译，输出同样顺序、同样项数的 JSON 字符串数组，不要输出其他任何内容：\n${JSON.stringify(texts)}`;
+
+// 接口地址: 可以填根地址、/v1 或完整的 /chat/completions; 只填域名时补 /v1
+function aiBase(raw) {
+    let s = String(raw || '').trim().replace(/\/+$/, '').replace(/\/chat\/completions$/i, '').replace(/\/+$/, '');
+    if (!s) return '';
+    if (!/^https?:\/\//i.test(s)) s = 'https://' + s;
+    try {
+        const u = new URL(s);
+        return u.pathname === '/' || u.pathname === '' ? u.origin + '/v1' : u.origin + u.pathname.replace(/\/+$/, '');
+    } catch (e) { return ''; }
+}
+function aiCfg() {
+    const effort = String(GM_getValue('ai_effort', '') || '');
+    return {
+        base: aiBase(GM_getValue('ai_base', '')),
+        key: String(GM_getValue('apikey:ai', '') || '').trim(),
+        model: String(GM_getValue('ai_model', '') || '').trim(),
+        effort: AI_EFFORTS.some(([v]) => v === effort) ? effort : '',
+    };
+}
+// 每个模型的思考程度能力: { effort: true/false, src: 'meta'(模型列表标明) / 'probe'(测试得出), rejected: [接口拒绝过的档位] }
+let aiCapsMemo = null; // ai_caps 可能有几百个模型: 内存里留一份, 免得每次请求都深拷贝; 其他标签页修改时由 Settings 清掉
+const aiCapsAll = () => { if (!aiCapsMemo) { const v = GM_getValue('ai_caps', null); aiCapsMemo = v && typeof v === 'object' ? v : {}; } return aiCapsMemo; };
+const aiCaps = model => aiCapsAll()[model] || {};
+function setAiCaps(model, patch) {
+    const all = aiCapsAll();
+    all[model] = { ...(all[model] || {}), ...patch };
+    GM_setValue('ai_caps', all);
+}
+function aiHeaders(key) {
+    const headers = { 'Content-Type': 'application/json' };
+    if (key) headers.Authorization = 'Bearer ' + key;
+    return headers;
+}
+// 把接口返回的错误原因(OpenAI 格式 { error: { message } })附在报错后面, 方便排查
+function aiError(err) {
+    if (err && err.body && !err.aiDetail) {
+        err.aiDetail = true;
+        try {
+            const j = JSON.parse(err.body);
+            const m = (j && j.error && (j.error.message || (typeof j.error === 'string' && j.error))) || (j && j.message);
+            if (typeof m === 'string' && m.trim()) err.message += '：' + m.trim().slice(0, 120);
+        } catch (e) { /* 非 JSON */ }
+    }
+    return err;
+}
+async function aiChat(cfg, messages, { effort = '', timeout = 60000 } = {}) {
+    const body = { model: cfg.model, messages, stream: false };
+    if (effort) body.reasoning_effort = effort;
+    let res;
+    try {
+        res = await request({ method: 'POST', url: cfg.base + '/chat/completions', headers: aiHeaders(cfg.key), data: JSON.stringify(body), timeout, anonymous: true });
+    } catch (err) { throw aiError(err); }
+    const data = parseJSON(res.responseText, 'AI 接口');
+    const choice = data && Array.isArray(data.choices) && data.choices[0];
+    const content = choice && choice.message && choice.message.content;
+    const text = (typeof content === 'string' ? content : Array.isArray(content) ? content.map(p => (p && p.text) || '').join('') : '')
+        .replace(/<think>[\s\S]*?<\/think>/gi, '').trim(); // 部分推理模型把思考过程放在正文里
+    if (!text) throw new TranslateError('AI 接口返回内容为空' + (choice && choice.finish_reason === 'length' ? '（输出被截断，可调低思考程度）' : ''));
+    return text;
+}
+// 翻译请求: 带上选择的思考程度; 接口不接受这一档(400)时去掉参数重试, 并记下来以后不再发送
+async function aiCall(cfg, messages) {
+    const caps = aiCaps(cfg.model);
+    const effort = cfg.effort && caps.effort !== false && !(caps.rejected || []).includes(cfg.effort) ? cfg.effort : '';
+    try {
+        return await aiChat(cfg, messages, { effort });
+    } catch (err) {
+        if (!effort || err.status !== 400) throw err;
+        const text = await aiChat(cfg, messages);
+        setAiCaps(cfg.model, { rejected: [...new Set([...(caps.rejected || []), effort])] });
+        console.warn(`[翻译机] 接口不接受思考程度「${effort}」（${err.message}），已改为不发送该参数`);
+        return text;
+    }
+}
+// 批量结果: 模型可能包一层 ```json 代码块或多说几句, 取出其中的 JSON 数组; 项数或类型不对返回 null
+function parseAiList(text, n) {
+    const s = String(text || '').replace(/^```[a-z]*\s*/i, '').replace(/\s*```$/, '');
+    const a = s.indexOf('['), b = s.lastIndexOf(']');
+    if (a < 0 || b <= a) return null;
+    try {
+        const v = JSON.parse(s.slice(a, b + 1));
+        return Array.isArray(v) && v.length === n && v.every(x => typeof x === 'string') ? v : null;
+    } catch (e) { return null; }
+}
+// 获取模型列表(GET /models); OpenRouter 等会列出模型支持的参数, 顺便记下能否调节思考程度
+async function aiListModels(cfg) {
+    if (!cfg.base) throw new TranslateError('请先填写接口地址');
+    let res;
+    try {
+        res = await request({ method: 'GET', url: cfg.base + '/models', headers: aiHeaders(cfg.key), timeout: 20000, anonymous: true });
+    } catch (err) { throw aiError(err); }
+    const data = parseJSON(res.responseText, '模型列表');
+    const items = Array.isArray(data) ? data : (data && (data.data || data.models)) || [];
+    const ids = [], all = aiCapsAll();
+    let meta = false;
+    for (const m of items) {
+        const id = String(typeof m === 'string' ? m : (m && (m.id || m.name)) || '').replace(/^models\//, '');
+        if (!id) continue;
+        ids.push(id);
+        if (m && Array.isArray(m.supported_parameters)) {
+            all[id] = { ...(all[id] || {}), effort: m.supported_parameters.some(p => /reasoning/.test(p)), src: 'meta' };
+            meta = true;
+        }
+    }
+    if (meta) GM_setValue('ai_caps', all);
+    const chat = ids.filter(id => !AI_NON_CHAT.test(id));
+    return [...new Set(chat.length ? chat : ids)].sort();
+}
+// 测试连接, 并检测接口是否接受思考程度参数: 先带 reasoning_effort 请求, 400 时去掉再试
+async function aiProbe(cfg) {
+    if (!cfg.base || !cfg.model) throw new TranslateError('请先填写接口地址并选择模型');
+    const messages = [{ role: 'system', content: AI_PROMPT }, { role: 'user', content: 'Hello, world!' }];
+    const known = aiCaps(cfg.model);
+    if (known.src !== 'meta' || known.effort) {
+        const t0 = Date.now();
+        try {
+            const text = await aiChat(cfg, messages, { effort: 'low', timeout: 30000 });
+            if (known.src !== 'meta') setAiCaps(cfg.model, { effort: true, src: 'probe' });
+            return { ms: Date.now() - t0, text };
+        } catch (err) { if (err.status !== 400) throw err; }
+    }
+    const t1 = Date.now();
+    const text = await aiChat(cfg, messages, { timeout: 30000 });
+    if (known.src !== 'meta') setAiCaps(cfg.model, { effort: false, src: 'probe' });
+    return { ms: Date.now() - t1, text };
+}
 
 const ENGINES = {
     '必应翻译': defineEngine({
@@ -529,73 +658,35 @@ const ENGINES = {
         },
     }),
 
-    'DeepL API(需Key)': defineEngine({
-        keyId: 'deepl',
-        maxChars: 5000, batchSize: 40, batchChars: 20000,
+    // 用户自己配置的大模型(OpenAI 兼容接口): 批量时让模型按 JSON 数组返回, 格式不对就逐条翻译
+    [AI_ENGINE]: defineEngine({
+        keyId: 'ai', // 需要用户配置: 不作为其他引擎失败时的备用, 免得悄悄消耗付费额度
+        maxChars: 2000, batchSize: 8, batchChars: 3000,
+        ready() { const c = aiCfg(); return !!(c.base && c.model); },
+        cacheTag() { return aiCfg().model; }, // 换模型后不沿用旧模型的缓存译文
         async translateBatch(texts) {
-            const key = apiKey('deepl', 'DeepL');
-            const host = /:fx$/.test(key) ? 'https://api-free.deepl.com' : 'https://api.deepl.com';
-            const res = await request({
-                method: 'POST',
-                url: host + '/v2/translate',
-                headers: { 'Authorization': 'DeepL-Auth-Key ' + key, 'Content-Type': 'application/json' },
-                data: JSON.stringify({ text: texts, target_lang: 'ZH-HANS' }),
-                anonymous: true,
-            });
-            const list = (parseJSON(res.responseText, 'DeepL').translations || []).map(t => t.text);
-            if (list.length !== texts.length) throw new TranslateError('DeepL 返回格式异常');
-            return list;
-        },
-    }),
-
-    '微软Azure(需Key)': defineEngine({
-        keyId: 'azure',
-        maxChars: 5000, batchSize: 50, batchChars: 20000,
-        async translateBatch(texts) {
-            const key = apiKey('azure', 'Azure Translator');
-            const region = String(GM_getValue('apikey:azure_region', '') || '').trim();
-            const headers = { 'Ocp-Apim-Subscription-Key': key, 'Content-Type': 'application/json' };
-            if (region) headers['Ocp-Apim-Subscription-Region'] = region;
-            const res = await request({
-                method: 'POST',
-                url: 'https://api.cognitive.microsofttranslator.com/translate?api-version=3.0&to=zh-Hans',
-                headers,
-                data: JSON.stringify(texts.map(t => ({ Text: t }))),
-                anonymous: true,
-            });
-            const data = parseJSON(res.responseText, 'Azure');
-            const list = Array.isArray(data) ? data.map(d => d && d.translations && d.translations[0] && d.translations[0].text) : [];
-            if (list.length !== texts.length || list.some(v => typeof v !== 'string')) throw new TranslateError('Azure 返回格式异常');
-            return list;
-        },
-    }),
-
-    'Google Cloud(需Key)': defineEngine({
-        keyId: 'gcloud',
-        maxChars: 5000, batchSize: 100, batchChars: 20000,
-        async translateBatch(texts) {
-            const key = apiKey('gcloud', 'Google Cloud Translation');
-            const res = await request({
-                method: 'POST',
-                url: 'https://translation.googleapis.com/language/translate/v2?key=' + enc(key),
-                headers: { 'Content-Type': 'application/json' },
-                data: JSON.stringify({ q: texts, target: 'zh-CN', format: 'text' }),
-                anonymous: true,
-            });
-            const data = parseJSON(res.responseText, 'Google Cloud');
-            const list = ((data.data && data.data.translations) || []).map(t => decodeEntities(t.translatedText));
-            if (list.length !== texts.length) throw new TranslateError('Google Cloud 返回格式异常');
-            return list;
+            const cfg = aiCfg();
+            if (!cfg.base || !cfg.model) throw new TranslateError('AI 翻译未配置：请在控制面板「全局设置 → AI 模型翻译」填写接口地址并选择模型', { fatal: true });
+            const sys = { role: 'system', content: AI_PROMPT };
+            const one = t => aiCall(cfg, [sys, { role: 'user', content: t }]);
+            if (texts.length === 1) return [await one(texts[0])];
+            const list = parseAiList(await aiCall(cfg, [sys, { role: 'user', content: aiBatchPrompt(texts) }]), texts.length);
+            if (list) return list;
+            console.warn('[翻译机] AI 没有按格式返回批量结果，改为逐条翻译');
+            const out = [];
+            for (let i = 0; i < texts.length; i += 3) out.push(...await Promise.all(texts.slice(i, i + 3).map(one)));
+            return out;
         },
     }),
 };
 
-const API_KEY_FIELDS = [
-    ['deepl', 'DeepL API Key（免费版以 :fx 结尾）'],
-    ['azure', 'Azure Translator Key'],
-    ['azure_region', 'Azure 资源区域（如 eastasia，全局资源可留空）'],
-    ['gcloud', 'Google Cloud Translation API Key'],
-];
+// 缓存按引擎区分; AI 翻译还按模型区分
+function cacheName(name) {
+    const e = ENGINES[name];
+    let tag = '';
+    try { tag = e && e.cacheTag ? e.cacheTag() : ''; } catch (err) { /* 忽略 */ }
+    return tag ? name + '#' + tag : name;
+}
 
 // 已失效/已剔除引擎 -> 迁移目标
 const ENGINE_MIGRATION = {
@@ -608,6 +699,9 @@ const ENGINE_MIGRATION = {
     '阿里翻译': DEFAULT_ENGINE,
     '爱词霸翻译': DEFAULT_ENGINE,
     '有道翻译': '有道翻译mobile',
+    'DeepL API(需Key)': DEFAULT_ENGINE,
+    '微软Azure(需Key)': DEFAULT_ENGINE,
+    'Google Cloud(需Key)': DEFAULT_ENGINE,
 };
 
 // rule: 当前网站规则; 网站单独指定了引擎(或关闭翻译)时优先使用
@@ -668,7 +762,7 @@ const Translator = {
         return { text: chunks.length === 1 ? texts[0] : joinChunks(chunks, texts), engine };
     },
     translateUnit(text) {
-        const key = Cache.key(this.engineName, text);
+        const key = Cache.key(cacheName(this.engineName), text);
         const cached = Cache.get(key);
         if (cached != null) return Promise.resolve({ text: cached, engine: this.engineName });
         // 进行中的请求按原文去重(与引擎无关): 自动切换后同一原文不会重复请求
@@ -714,11 +808,15 @@ const Translator = {
             if (this.isDown() || !this.engine) break; // 冷却中, 或翻译已在运行中被关闭
             const name = this.engineName, engine = this.engine;
             // 还有备用引擎时少重试一次以尽快切换; 其他批次已切换引擎或已进入冷却时, 立即放弃当前引擎
-            const retries = CFG.auto_switch && this.hasFallback(name) ? 2 : 3;
+            // 需要用户配置的引擎(AI 翻译)不自动切换: 出错直接提示, 不悄悄把内容发给用户没选的服务
+            const keyed = !!engine.keyId;
+            const retries = keyed ? 2 : CFG.auto_switch && this.hasFallback(name) ? 2 : 3;
+            const cname = cacheName(name); // 发起时固定缓存键: 请求途中换了模型, 结果也不会记到新模型名下
             try {
                 const results = await withRetry(() => translateWith(engine, texts).catch(err => { throw markFatalForKeyed(engine, err); }), retries, 600,
                     () => this.engineName === name && !this.isDown());
                 this.failedAt.delete(name);
+                this.keyed400 = 0;
                 // 冷却期间仍有引擎成功: 解除冷却并改用它
                 if (this.isDown()) {
                     this.downUntil = 0;
@@ -731,7 +829,7 @@ const Translator = {
                 }
                 batch.forEach((item, i) => {
                     const value = String(results[i] == null ? '' : results[i]);
-                    if (value.trim()) Cache.set(Cache.key(name, item.text), value);
+                    if (value.trim()) Cache.set(Cache.key(cname, item.text), value);
                     item.resolve({ text: value, engine: name });
                 });
                 return;
@@ -740,6 +838,13 @@ const Translator = {
                 if (err && typeof err === 'object' && !err.engine) err.engine = name; // 出错提示显示实际报错的引擎
                 // 等待期间引擎已被用户或其他批次换掉: 不归咎当前选择的引擎, 直接用新引擎重试(关闭翻译则结束)
                 if (this.engineName !== name) { if (!this.engine) break; continue; }
+                // 400 多是这一批内容本身的问题(审核、过长): 只让这一批报错; 其他错误(Key/地址/模型/网络)进入冷却并提示
+                if (keyed) {
+                    // 不少服务对「模型不存在」也返回 400: 连续 3 批 400 或报错提到 model 时按配置错误处理, 免得每批都报错
+                    const bad400 = err.status === 400 && (++this.keyed400 >= 3 || /model/i.test(err.message || ''));
+                    if ((err.status !== 400 || bad400) && !this.isDown()) this.markDown(err, name);
+                    break;
+                }
                 if (!CFG.auto_switch) { if (!this.isDown()) this.markDown(err, name); break; } // 不切换, 只冷却
                 if (!this.switchFrom(name, err)) break;
             }
@@ -750,12 +855,10 @@ const Translator = {
     // 自动切换: 仅当前页面生效, 不修改用户保存的引擎选择
     FAIL_TTL: 60000,         // 引擎失败后这段时间内不会再被自动切换选中
     failedAt: new Map(),
+    keyed400: 0, // AI 翻译连续返回 400 的批次数
     recentlyFailed(n) { return Date.now() - (this.failedAt.get(n) || 0) < this.FAIL_TTL; },
     fallbackOrder() {
-        return Object.keys(ENGINES).filter(n => {
-            const e = ENGINES[n];
-            return !e.keyId || !!String(GM_getValue('apikey:' + e.keyId, '') || '').trim();
-        });
+        return Object.keys(ENGINES).filter(n => !ENGINES[n].keyId); // 需要用户配置的引擎(AI 翻译)不作为备用, 免得悄悄消耗付费额度
     },
     switchFrom(failedName, err) {
         if (this.isDown()) return false;
@@ -793,18 +896,21 @@ const Translator = {
         this.downErr = null;
         this.failedSnapshot = null;
         this.failedAt.clear();
+        this.keyed400 = 0;
         if (this.preferred && ENGINES[this.preferred]) this.switchTo(this.preferred); // 手动重试从用户选择的引擎重新开始
         clearTimeout(this.downTimer);
         this.emit();
     },
 };
 
-// 只有需要 API Key 的引擎才把 400/401/403/456 视为致命错误(不再重试); 免 Key 引擎的这些状态多为临时拦截/限流, 照常重试
+// 只有需要用户配置的引擎(AI 翻译)才把 400/401/403/404/456 视为致命错误(不再重试); 免 Key 引擎的这些状态多为临时拦截/限流, 照常重试
 function markFatalForKeyed(engine, err) {
-    if (err && engine && engine.keyId && [400, 401, 403, 456].includes(err.status)) {
+    if (err && engine && engine.keyId && [400, 401, 403, 404, 456].includes(err.status)) {
         err.fatal = true;
-        // 400 也可能是请求本身有问题, 不一口咬定是 Key 的错
-        if (!/API Key/.test(err.message)) err.message += err.status === 400 ? '，请求无效或 API Key 无效' : '，请检查 API Key 与额度';
+        if (!err.keyHinted) {
+            err.keyHinted = true;
+            err.message += err.status === 404 ? '，请检查接口地址与模型名' : err.status === 400 ? '，可检查模型名与思考程度' : '，请检查 API Key 与额度';
+        }
     }
     return err;
 }
@@ -917,7 +1023,7 @@ function optionSetting(key, rule, option) {
 // 译文前的引擎小标签用英文短名: 必应翻译 → Bing, 有道翻译mobile → Youdao; 多引擎分段时逐个转换
 const ENGINE_LABEL = {
     '必应翻译': 'Bing', '谷歌翻译': 'Google', '有道翻译mobile': 'Youdao', '彩云小译': 'Caiyun',
-    'DeepL API(需Key)': 'DeepL', '微软Azure(需Key)': 'Azure', 'Google Cloud(需Key)': 'Google Cloud',
+    [AI_ENGINE]: 'AI',
 };
 const shortOne = name => ENGINE_LABEL[name]
     || String(name || '').replace(/（.*?）|\(.*?\)/g, '').replace(/mobile$|\s*API$/i, '').replace(/翻译$/, '').trim() || name;
@@ -1674,26 +1780,6 @@ const Scanner = {
 
 /* ============================ 油猴菜单 ============================ */
 
-function maskKey(v) {
-    v = String(v || '');
-    if (!v) return '（未设置）';
-    return v.length <= 8 ? '****' : v.slice(0, 4) + '****' + v.slice(-4);
-}
-
-function promptApiKeys() {
-    for (const [name, label] of API_KEY_FIELDS) {
-        const current = GM_getValue('apikey:' + name, '');
-        const input = prompt(`${label}\n当前：${maskKey(current)}\n留空保持不变，输入 - 清除`, '');
-        if (input === null) return; // 取消: 中止后续项
-        const v = input.trim();
-        if (v === '-') GM_deleteValue('apikey:' + name);
-        else if (v) GM_setValue('apikey:' + name, v);
-    }
-    Translator.resetFailures(); // 新 Key 立即可用: 清掉之前因 Key 无效记下的失败
-    Scanner.schedule();
-    alert('API Key 已保存，立即生效');
-}
-
 function registerMenus() {
     GM_registerMenuCommand('重置悬浮球位置', () => {
         GM_setValue('position_top', '9px');
@@ -1705,7 +1791,7 @@ function registerMenus() {
         GM_setValue('show_translate_ball', !GM_getValue('show_translate_ball', true));
         Settings.scheduleApply();
     });
-    GM_registerMenuCommand('设置 API Key（DeepL / Azure / Google Cloud）', promptApiKeys);
+    GM_registerMenuCommand('AI 翻译设置', () => { if (!Panel.ball) initPanel(); if (Panel.openTab) Panel.openTab('global'); });
     GM_registerMenuCommand('清空翻译缓存', () => { Cache.clear(); alert('翻译缓存已清空'); });
 }
 
@@ -1766,6 +1852,19 @@ select{font:inherit;font-size:13px;color:var(--fg);background:var(--soft);border
 .opt{border:1px solid var(--line);border-radius:10px;padding:0 10px;margin:0 0 8px}
 .opt summary{cursor:pointer;font-size:12px;color:var(--muted);padding:0 0 6px}
 .opt details .row{padding:5px 0}
+.field{padding:6px 0}
+.field>.lbl{font-size:12px;color:var(--muted);margin:0 0 4px}
+.field select{max-width:none;min-width:150px}
+.inp{box-sizing:border-box;width:100%;font:inherit;font-size:13px;color:var(--fg);background:var(--soft);border:1px solid var(--line);border-radius:8px;padding:5px 8px;outline:none}
+.inp:focus,select:focus{border-color:var(--accent);outline:none}
+.line{display:flex;align-items:center;gap:8px}
+.line>select{flex:1;min-width:0}
+.sbtn{flex:none;font:inherit;font-size:12px;padding:4px 10px;border-radius:8px;border:1px solid var(--line);background:var(--soft);color:var(--fg);cursor:pointer;white-space:nowrap}
+.sbtn:hover:not(:disabled){border-color:var(--accent);color:var(--accent)}
+.sbtn:disabled{opacity:.5;cursor:default}
+.ai .sub{margin-top:3px}
+.ai-foot{padding:8px 0 2px}
+.ai-st{flex:1;min-width:0;word-break:break-all}
 .hint{font-size:12px;color:var(--warn);padding:2px 0 6px}
 .empty{color:var(--muted);font-size:13px;padding:18px 0;text-align:center}
 .foot{display:flex;gap:8px;padding:10px 16px 14px;border-top:1px solid var(--line)}
@@ -1863,7 +1962,137 @@ function initPanel() {
         if (s.value !== value) s.value = inheritText ? '' : DEFAULT_ENGINE;
         return s;
     };
-    const keyHint = name => (/需Key/.test(name) ? '该引擎需要 API Key，请点击下方「API Key」填写' : '');
+    const keyHint = name => (name === AI_ENGINE && !ENGINES[AI_ENGINE].ready() ? 'AI 翻译需要先在「全局设置 → AI 模型翻译」填写接口地址并选择模型' : '');
+    // AI 模型翻译: 填好接口地址(和 Key)后自动获取模型列表; 选好模型后自动测试连接, 并检测能否调节思考程度
+    const renderAi = onChange => {
+        const st = h('div', { className: 'sub ai-st' });
+        const setSt = (text, bad = false) => { st.textContent = text; st.style.color = bad ? 'var(--bad)' : ''; };
+        const errText = err => (err && err.message) || String(err);
+        const field = (label, control) => h('div', { className: 'field' }, h('div', { className: 'lbl', textContent: label }), control);
+        const gmStr = k => String(GM_getValue(k, '') || '');
+        const base = h('input', { className: 'inp', type: 'text', spellcheck: false, placeholder: 'https://api.openai.com/v1', value: gmStr('ai_base') });
+        const key = h('input', { className: 'inp', type: 'password', autocomplete: 'new-password', placeholder: 'sk-…（本地模型可留空）', value: gmStr('apikey:ai') });
+        const model = h('select', {});
+        const effort = h('select', {}, AI_EFFORTS.map(([v, label]) => h('option', { value: v, textContent: label })));
+        const effortSub = h('div', { className: 'sub' });
+        const warn = h('div', { className: 'hint' });
+        // 本机/内网: localhost、单标签主机名、.local、IPv4 私有网段、IPv6 回环/ULA/链路本地
+        const isLocalHost = hn => /^localhost$|^[^.:]+$|\.local$/i.test(hn)
+            || (/^\d+\.\d+\.\d+\.\d+$/.test(hn) && /^(127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(hn))
+            || /^\[(::1|f[cd][0-9a-f]*:|fe80:)/i.test(hn);
+        const updWarn = () => {
+            const b = aiBase(base.value);
+            let host = '';
+            try { host = b ? new URL(b).hostname : ''; } catch (e) { /* 忽略 */ }
+            warn.textContent = /^http:/i.test(b) && key.value.trim() && host && !isLocalHost(host) ? '接口地址是 http，API Key 会明文传输，建议改用 https' : '';
+            warn.style.display = warn.textContent ? '' : 'none';
+        };
+        const fetchBtn = h('button', { type: 'button', className: 'sbtn', textContent: '获取模型', onclick: () => fetchModels() });
+        const testBtn = h('button', { type: 'button', className: 'sbtn', textContent: '测试', onclick: () => probe() });
+        let busy = false, qFetch = false, qProbe = false; // 忙碌时的新操作排队, 结束后补跑(先获取模型, 再测试)
+        const setBusy = v => { busy = v; fetchBtn.disabled = v; testBtn.disabled = v; };
+        const done = () => {
+            setBusy(false);
+            const f = qFetch, p = qProbe;
+            qFetch = qProbe = false;
+            if (f) fetchModels(true).then(() => { if (p) probe(); }); else if (p) probe();
+        };
+        const changed = () => { Translator.resetFailures(); applied(); if (onChange) onChange(); };
+        const fillModels = () => {
+            const cur = aiCfg().model;
+            const saved = GM_getValue('ai_models', null);
+            const list = Array.isArray(saved) ? saved : [];
+            const names = cur && !list.includes(cur) ? [cur, ...list] : list;
+            model.replaceChildren(
+                h('option', { value: '', textContent: names.length ? '请选择模型' : '（填好接口地址后自动获取）' }),
+                ...names.map(n => h('option', { value: n, textContent: n })),
+                h('option', { value: '__manual', textContent: '手动输入模型名…' }));
+            model.value = cur;
+        };
+        const fillEffort = () => {
+            const c = aiCfg();
+            const caps = c.model ? aiCaps(c.model) : {};
+            effort.value = c.effort;
+            effort.disabled = caps.effort === false;
+            const label = (AI_EFFORTS.find(([v]) => v === c.effort) || [])[1];
+            effortSub.textContent = !c.model ? ''
+                : caps.effort === false ? '该模型不支持调节思考程度，不会发送此参数'
+                : (caps.rejected || []).includes(c.effort) ? `接口不接受「${label}」这一档，实际不会发送，可换一档`
+                : caps.effort === true ? (caps.src === 'meta' ? '模型列表标明支持调节思考程度' : '已检测：接口接受思考程度参数')
+                : '尚未检测（选择模型后会自动检测）';
+        };
+        const fetchModels = async (quiet = false) => {
+            if (busy) { qFetch = true; return; }
+            const c = aiCfg();
+            if (!c.base) { if (!quiet) setSt('请先填写接口地址', true); return; }
+            setBusy(true);
+            setSt('正在获取模型列表…');
+            try {
+                const list = await aiListModels(c);
+                if (aiCfg().base !== c.base) return; // 获取期间地址又改了: 丢弃旧地址的结果
+                GM_setValue('ai_models', list);
+                fillModels();
+                fillEffort();
+                setSt(list.length ? `已获取 ${list.length} 个模型${c.model ? '' : '，请选择一个'}` : '接口没有返回模型，可选择「手动输入模型名」', !list.length);
+            } catch (err) {
+                setSt('获取模型失败：' + errText(err) + '。可选择「手动输入模型名」', true);
+            } finally { done(); }
+        };
+        const probe = async () => {
+            if (busy) { qProbe = true; return; }
+            const c = aiCfg();
+            if (!c.base || !c.model) { setSt('请先填写接口地址并选择模型', true); return; }
+            setBusy(true);
+            setSt(`正在测试 ${c.model}…`);
+            try {
+                const r = await aiProbe(c);
+                if (aiCfg().model !== c.model || aiCfg().base !== c.base) return; // 测试期间换了模型或地址: 丢弃旧结果
+                fillEffort();
+                setSt(`连接正常，用时 ${(r.ms / 1000).toFixed(1)} 秒 · 测试译文：${r.text.slice(0, 30)}`);
+            } catch (err) {
+                setSt('测试失败：' + errText(err), true);
+            } finally { done(); }
+        };
+        const saveConn = () => {
+            const b = base.value.trim(), k = key.value.trim();
+            if (b === gmStr('ai_base') && k === gmStr('apikey:ai')) return;
+            if (b) GM_setValue('ai_base', b); else GM_deleteValue('ai_base');
+            if (k) GM_setValue('apikey:ai', k); else GM_deleteValue('apikey:ai');
+            changed();
+            if (b) fetchModels(true);
+        };
+        base.addEventListener('change', saveConn);
+        base.addEventListener('input', updWarn);
+        key.addEventListener('input', updWarn);
+        key.addEventListener('change', saveConn);
+        model.addEventListener('change', () => {
+            let v = model.value;
+            if (v === '__manual') {
+                v = String(prompt('输入模型名称（如 gpt-4o-mini、deepseek-chat、qwen-plus）', aiCfg().model) || '').trim();
+                if (!v) { fillModels(); return; }
+            }
+            if (v) GM_setValue('ai_model', v); else GM_deleteValue('ai_model');
+            fillModels();
+            fillEffort();
+            changed();
+            if (v) probe();
+        });
+        effort.addEventListener('change', () => {
+            if (effort.value) GM_setValue('ai_effort', effort.value); else GM_deleteValue('ai_effort');
+            fillEffort();
+            applied();
+        });
+        fillModels();
+        fillEffort();
+        updWarn();
+        if (!aiCfg().base) setSt('支持 OpenAI 兼容接口：OpenAI、DeepSeek、通义千问、Kimi、智谱、OpenRouter、硅基流动、Ollama 等');
+        return h('div', { className: 'sec ai' }, h('div', { className: 'sec-t', textContent: 'AI 模型翻译' }),
+            field('接口地址', base),
+            field('API Key', key), warn,
+            field('模型', h('div', { className: 'line' }, model, fetchBtn)),
+            field('思考程度', h('div', {}, effort, effortSub)),
+            h('div', { className: 'line ai-foot' }, st, testBtn));
+    };
 
     const pages = { site: h('div', { className: 'page' }), global: h('div', { className: 'page' }), rules: h('div', { className: 'page' }) };
 
@@ -1912,6 +2141,7 @@ function initPanel() {
         updateHint();
         page.append(
             sec('翻译引擎', row('默认引擎', sel, '各网站可在「当前网站」里单独指定'), hint),
+            renderAi(updateHint),
             sec('通用', ...Object.entries(BASE_OPTIONS).map(([key, def]) => row(def.declare, sw(CFG[key], v => { GM_setValue(key, v); applied(); })))));
     };
 
@@ -1940,7 +2170,7 @@ function initPanel() {
     const status = h('div', { className: 'status' }, h('span', { className: 'dot' }), statusText);
 
     const foot = h('div', { className: 'foot' },
-        h('button', { type: 'button', className: 'btn', textContent: 'API Key', title: '设置 DeepL / Azure / Google Cloud 的 API Key', onclick: promptApiKeys }),
+        h('button', { type: 'button', className: 'btn', textContent: 'AI 设置', title: '在「全局设置」里配置 AI 模型翻译的接口地址、Key 和模型', onclick: () => show('global') }),
         h('button', {
             type: 'button', className: 'btn', textContent: '重试失败项', title: '解除暂停，从选择的引擎重新开始，并重新翻译页面上报错的内容',
             onclick: () => {
@@ -1977,6 +2207,9 @@ function initPanel() {
         e.preventDefault();
         close();
     }, true);
+    // 在面板输入框里打字时, 按键不传给页面(避免触发 YouTube 等网站的快捷键); 文字输入是默认行为, 不受影响
+    // 冒泡到遮罩层时截停: 面板内的输入框照常收到按键, 页面收不到(Esc 由上面的捕获监听单独处理)
+    for (const t of ['keydown', 'keyup', 'keypress']) mask.addEventListener(t, e => { if (e.key !== 'Escape') e.stopPropagation(); });
 
     // 悬浮球图标(Material「translate」图标), 用 createElementNS 构建, 不使用 innerHTML
     const SVG_NS = 'http://www.w3.org/2000/svg';
@@ -2036,7 +2269,7 @@ function initPanel() {
     ball.addEventListener('pointercancel', () => { drag = null; ball.classList.remove('dragging'); placeBall(ball); });
 
     shadow.append(mask, ball);
-    Object.assign(Panel, { ball, mask, status, statusText, repaint: () => painters.forEach(p => p()) });
+    Object.assign(Panel, { ball, mask, status, statusText, repaint: () => painters.forEach(p => p()), openTab: id => { currentTab = id; open(); } });
     document.addEventListener('fullscreenchange', () => Panel.sync());
     let resizeTimer = null; // 窗口缩小后把悬浮球拉回可视范围
     window.addEventListener('resize', () => { clearTimeout(resizeTimer); resizeTimer = setTimeout(() => placeBall(ball), 200); });
@@ -2105,9 +2338,12 @@ const Settings = {
         if (typeof GM_addValueChangeListener !== 'function') return; // 不支持监听时, 面板和菜单仍会直接调用 scheduleApply
         // 网站级键全部监听: 其他标签页改了网站设置时, 本页面板的三态按钮也能同步刷新
         const siteKeys = ['translate_choice', ...Object.keys(BASE_OPTIONS).filter(k => BASE_OPTIONS[k].site)];
-        const keys = [...Object.keys(BASE_OPTIONS), 'translate_choice', 'show_translate_ball', 'position_top', 'position_right', 'position_dock', ...rules.map(r => 'enable_rule:' + r.name),
+        const keys = [...Object.keys(BASE_OPTIONS), 'translate_choice', 'ai_base', 'apikey:ai', 'ai_model', 'show_translate_ball', 'position_top', 'position_right', 'position_dock', ...rules.map(r => 'enable_rule:' + r.name),
             ...[...new Set(rules.map(siteOf))].flatMap(s => siteKeys.map(k => `site_setting:${k}:${s}`))];
         for (const key of keys) GM_addValueChangeListener(key, () => this.scheduleApply());
+        // 其他标签页修好了 AI 配置: 本页立即解除因配置错误进入的暂停
+        for (const key of ['ai_base', 'apikey:ai', 'ai_model']) GM_addValueChangeListener(key, (k, o, n, remote) => { if (remote && Translator.preferred === AI_ENGINE) Translator.resetFailures(); });
+        GM_addValueChangeListener('ai_caps', (k, o, n, remote) => { if (remote) aiCapsMemo = null; });
     },
     scheduleApply() {
         if (this.timer) return;
@@ -2142,8 +2378,9 @@ async function bootstrap() {
     if (typeof __TEST__ !== 'undefined') return; // 测试环境只加载定义
     if (IS_TOP) registerMenus();
     await Cache.init();
-    // 清理 v1.7–1.8 双语字幕留下的设置(字幕翻译已移除)
-    for (const k of ['yt_sub_style', 'yt_sub_pos', 'yt_sub_size', 'enable_option:youtube pc通用-CC字幕']) { try { GM_deleteValue(k); } catch (e) { /* 忽略 */ } }
+    // 清理已移除功能留下的设置: v1.7–1.8 双语字幕, v1.10 移除的 DeepL / Azure / Google Cloud API Key
+    for (const k of ['yt_sub_style', 'yt_sub_pos', 'yt_sub_size', 'enable_option:youtube pc通用-CC字幕', 'apikey:deepl', 'apikey:azure', 'apikey:azure_region', 'apikey:gcloud']) { try { GM_deleteValue(k); } catch (e) { /* 忽略 */ } }
+    for (const r of rules) { const k = siteKey('translate_choice', r); const v = GM_getValue(k, ''); if (v && v !== OFF_ENGINE && !ENGINES[v]) { try { GM_deleteValue(k); } catch (e) { /* 忽略 */ } } }
     const name = resolveEngineName(GetActiveRule());
     Translator.use(name === OFF_ENGINE ? null : name);
     // 始终启动: 全局或本站关闭时也要监听站内跳转, 跳到单独开启了翻译的网站/页面后才能开始翻译
