@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         翻译机（修复版）
 // @namespace    http://tampermonkey.net/
-// @version      1.11.0
-// @description  将常用社交网站的内容翻译为中文，直接请求翻译服务，不经过中间服务器；也可接入自己的 AI 模型（OpenAI 兼容接口）。基于 HolynnChen「翻译机」0.99 修复重构。
+// @version      1.12.0
+// @description  将常用社交网站的内容翻译为中文，直接请求翻译服务，不经过中间服务器；也可接入自己的大语言模型（LLM，OpenAI 兼容接口）。基于 HolynnChen「翻译机」0.99 修复重构。
 // @author       HolynnChen（原作者）
 // @homepageURL  https://github.com/LINKKDON/scripts
 // @supportURL   https://github.com/LINKKDON/scripts/issues
@@ -341,7 +341,7 @@ function defineEngine(engine) {
 
 function formBody(obj) { return new URLSearchParams(obj).toString(); }
 
-/* ---------- AI 模型翻译(OpenAI 兼容的 Chat Completions 接口) ---------- */
+/* ---------- LLM 翻译(OpenAI 兼容的 Chat Completions 接口) ---------- */
 const AI_ENGINE = 'AI翻译';
 // 思考程度: 「默认」不发送该参数, 由模型自己决定; 翻译一般用「最少/低」就够, 更快也更省
 const AI_EFFORTS = [['', '默认（不指定）'], ['minimal', '最少'], ['low', '低'], ['medium', '中'], ['high', '高']];
@@ -402,12 +402,12 @@ async function aiChat(cfg, messages, { effort = '', timeout = 60000 } = {}) {
     try {
         res = await request({ method: 'POST', url: cfg.base + '/chat/completions', headers: aiHeaders(cfg.key), data: JSON.stringify(body), timeout, anonymous: true });
     } catch (err) { throw aiError(err); }
-    const data = parseJSON(res.responseText, 'AI 接口');
+    const data = parseJSON(res.responseText, 'LLM 接口');
     const choice = data && Array.isArray(data.choices) && data.choices[0];
     const content = choice && choice.message && choice.message.content;
     const text = (typeof content === 'string' ? content : Array.isArray(content) ? content.map(p => (p && p.text) || '').join('') : '')
         .replace(/<think>[\s\S]*?<\/think>/gi, '').trim(); // 部分推理模型把思考过程放在正文里
-    if (!text) throw new TranslateError('AI 接口返回内容为空' + (choice && choice.finish_reason === 'length' ? '（输出被截断，可调低思考程度）' : ''));
+    if (!text) throw new TranslateError('LLM 接口返回内容为空' + (choice && choice.finish_reason === 'length' ? '（输出被截断，可调低思考程度）' : ''));
     return text;
 }
 // 翻译请求: 带上选择的思考程度; 接口不接受这一档(400)时去掉参数重试, 并记下来以后不再发送
@@ -694,7 +694,7 @@ const ENGINES = {
         cacheTag() { return aiCfg().model; }, // 换模型后不沿用旧模型的缓存译文
         async translateBatch(texts) {
             const cfg = aiCfg();
-            if (!cfg.base || !cfg.model) throw new TranslateError('AI 翻译未配置：请在控制面板「全局设置 → AI 模型翻译」填写接口地址并选择模型', { fatal: true });
+            if (!cfg.base || !cfg.model) throw new TranslateError('LLM 翻译未配置：请在控制面板「全局设置 → LLM 翻译」填写接口地址并选择模型', { fatal: true });
             const sys = { role: 'system', content: AI_PROMPT };
             const one = t => aiCall(cfg, [sys, { role: 'user', content: t }]);
             if (texts.length === 1) return [await one(texts[0])];
@@ -708,7 +708,7 @@ const ENGINES = {
     }),
 };
 
-// 缓存按引擎区分; AI 翻译还按模型区分
+// 缓存按引擎区分; LLM 翻译还按模型区分
 function cacheName(name) {
     const e = ENGINES[name];
     let tag = '';
@@ -840,7 +840,7 @@ const Translator = {
             if (this.isDown() || !this.engine) break; // 冷却中, 或翻译已在运行中被关闭
             const name = this.engineName, engine = this.engine;
             // 还有备用引擎时少重试一次以尽快切换; 其他批次已切换引擎或已进入冷却时, 立即放弃当前引擎
-            // 需要用户配置的引擎(AI 翻译)不自动切换: 出错直接提示, 不悄悄把内容发给用户没选的服务
+            // 需要用户配置的引擎(LLM 翻译)不自动切换: 出错直接提示, 不悄悄把内容发给用户没选的服务
             const keyed = !!engine.keyId;
             const retries = keyed ? 2 : CFG.auto_switch && this.hasFallback(name) ? 2 : 3;
             const cname = cacheName(name); // 发起时固定缓存键: 请求途中换了模型, 结果也不会记到新模型名下
@@ -887,10 +887,10 @@ const Translator = {
     // 自动切换: 仅当前页面生效, 不修改用户保存的引擎选择
     FAIL_TTL: 60000,         // 引擎失败后这段时间内不会再被自动切换选中
     failedAt: new Map(),
-    keyed400: 0, // AI 翻译连续返回 400 的批次数
+    keyed400: 0, // LLM 翻译连续返回 400 的批次数
     recentlyFailed(n) { return Date.now() - (this.failedAt.get(n) || 0) < this.FAIL_TTL; },
     fallbackOrder() {
-        return Object.keys(ENGINES).filter(n => !ENGINES[n].keyId); // 需要用户配置的引擎(AI 翻译)不作为备用, 免得悄悄消耗付费额度
+        return Object.keys(ENGINES).filter(n => !ENGINES[n].keyId); // 需要用户配置的引擎(LLM 翻译)不作为备用, 免得悄悄消耗付费额度
     },
     switchFrom(failedName, err) {
         if (this.isDown()) return false;
@@ -935,7 +935,7 @@ const Translator = {
     },
 };
 
-// 只有需要用户配置的引擎(AI 翻译)才把 400/401/403/404/456 视为致命错误(不再重试); 免 Key 引擎的这些状态多为临时拦截/限流, 照常重试
+// 只有需要用户配置的引擎(LLM 翻译)才把 400/401/403/404/456 视为致命错误(不再重试); 免 Key 引擎的这些状态多为临时拦截/限流, 照常重试
 function markFatalForKeyed(engine, err) {
     if (err && engine && engine.keyId && [400, 401, 403, 404, 456].includes(err.status)) {
         err.fatal = true;
@@ -1032,7 +1032,7 @@ const SITE_OF = {
     'youtube 直播聊天': 'YouTube', 'youtube 短视频': 'YouTube', 'youtube pc通用': 'YouTube', 'youtube mobile通用': 'YouTube', 'youtube 社区': 'YouTube',
     'reddit旧版': 'Reddit', 'reddit通用': 'Reddit',
     'telegram聊天新': 'Telegram', 'telegram聊天': 'Telegram',
-    'steam商店评测': 'Steam', 'steam社区': 'Steam',
+    'steam商店评测': 'Steam', 'steam新闻': 'Steam', 'steam社区': 'Steam',
     'nexusmods论坛': 'Nexus Mods', 'nexusmods': 'Nexus Mods',
 };
 function siteOf(rule) { return rule ? SITE_OF[rule.name] || rule.name : ''; }
@@ -1047,7 +1047,7 @@ const RULE_LABEL = {
     'youtube 直播聊天': '直播聊天', 'youtube 短视频': 'Shorts 短视频', 'youtube 社区': '社区帖子', 'youtube pc通用': '桌面版', 'youtube mobile通用': '移动版',
     'reddit旧版': '旧版 old.reddit', 'reddit通用': '新版',
     'telegram聊天新': '新版网页', 'telegram聊天': '旧版网页',
-    'steam商店评测': '商店', 'steam社区': '社区（评测 / 创意工坊 / 讨论）',
+    'steam商店评测': '商店', 'steam新闻': '新闻与公告', 'steam社区': '社区（评测 / 创意工坊 / 讨论）',
     'nexusmods论坛': '论坛', 'nexusmods': '模组页',
 };
 function siteLabel(rule) { const s = siteOf(rule); return SITE_LABEL[s] || s; }
@@ -1070,18 +1070,20 @@ function optionSetting(key, rule, option) {
 // 译文前的引擎小标签用英文短名: 必应翻译 → Bing, 有道翻译mobile → Youdao; 多引擎分段时逐个转换
 const ENGINE_LABEL = {
     '必应翻译': 'Bing', '谷歌翻译': 'Google', '有道翻译mobile': 'Youdao', '彩云小译': 'Caiyun',
-    [AI_ENGINE]: 'AI',
+    [AI_ENGINE]: 'LLM',
 };
 const shortOne = name => ENGINE_LABEL[name]
     || String(name || '').replace(/（.*?）|\(.*?\)/g, '').replace(/mobile$|\s*API$/i, '').replace(/翻译$/, '').trim() || name;
 const shortEngine = name => String(name || '').split(' + ').map(shortOne).join(' + ');
+// 面板下拉框和悬停提示里的引擎名(存储键仍是原名)
+const engineDisplay = name => (name === AI_ENGINE ? 'LLM 翻译' : name);
 
 function engineBadge(name) {
     const b = document.createElement('span');
     b.className = NODE_CLASS;
     b.dataset[MARK] = 'processed';
     b.textContent = shortEngine(name);
-    b.title = name;
+    b.title = String(name || '').split(' + ').map(engineDisplay).join(' + ');
     b.style.cssText = 'display:inline-block;font-size:0.72em;line-height:1.35;padding:0 0.35em;margin-right:0.45em;border:1px solid currentColor;border-radius:0.3em;opacity:0.7;vertical-align:0.08em;user-select:none;white-space:nowrap;letter-spacing:0.02em';
     return b;
 }
@@ -1236,20 +1238,136 @@ const steamCardText = e => Array.from(e.childNodes)
 // 标题类元素: 只取第一个链接的文字(不含站点名等附加信息)
 const firstLinkText = sel => e => { const a = e.querySelector(sel); return a ? a.textContent : ''; };
 
-// Steam「关于此游戏」整块翻译: 去掉开头的「About This Game」小标题; 译文放在小标题下方(描述常被折叠, 放末尾看不到)
-const steamAboutText = e => {
-    const t = (e.innerText || e.textContent || '').trim();
-    const head = e.firstElementChild && e.firstElementChild.tagName === 'H2' ? (e.firstElementChild.innerText || '').trim() : '';
-    return head && t.startsWith(head) ? t.slice(head.length).trim() : t;
-};
-function steamAboutSetter(options) {
-    const span = baseTextSetter(options);
-    const el = options.element;
-    if (!span || span.parentNode !== el) return;
-    const head = el.firstElementChild && el.firstElementChild.tagName === 'H2' ? el.firstElementChild : null;
-    if (head) head.after(span); else el.prepend(span);
-    span.style.margin = '0 0 1em';
+/* ---------- 长文按段落翻译 ---------- */
+// 像 GitHub 那样每段译文紧跟在该段下面, 不再整块翻译后把译文堆在最底下:
+// 段落/列表项/小标题等块级元素各算一段; 直接用 <br> 排版的文字(老式 BBCode: Nexus 模组描述、创意工坊、Steam 老游戏描述)
+// 按空行(两个 <br>)或块级元素分段, 每段包进一个 span 再翻译; 单个 <br> 算段内换行
+const PARA_CLASS = 'translate-para';
+const BLOCK_TAGS = new Set(['DIV', 'P', 'UL', 'OL', 'LI', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'TABLE', 'THEAD', 'TBODY', 'TR', 'TD', 'TH',
+    'BLOCKQUOTE', 'PRE', 'HR', 'IMG', 'IFRAME', 'VIDEO', 'FIGURE', 'SECTION', 'ARTICLE', 'DL', 'DT', 'DD', 'DETAILS', 'SUMMARY', 'CENTER', 'FORM']);
+const BLOCK_SEL = 'div,p,ul,ol,li,h1,h2,h3,h4,h5,h6,table,blockquote,pre,dl,details,section,article,center,[role=paragraph]';
+const LEAF_SEL = 'p,li,h1,h2,h3,h4,h5,h6,dt,dd,td,th,summary,div,[role=paragraph]';
+const PARA_BOUNDARY = 'pre,script,style,noscript,textarea,.bbc_spoiler_show'; // 分段时当作边界, 不并入段落
+const PARA_SKIP = 'pre,script,style,noscript,textarea,.bbc_spoiler_show';     // 不翻译: 代码块、Nexus 剧透的「Show」按钮
+const RE_SPOILER_LABEL = /^\s*Spoiler:?\s*$/i;
+const hasWords = s => /\p{L}{2}/u.test(s || '');
+const isBlankText = n => n.nodeType === 3 && !n.textContent.trim();
+function lastSolid(nodes) {
+    for (let i = nodes.length - 1; i >= 0; i--) if (!isBlankText(nodes[i])) return nodes[i];
+    return null;
 }
+// 是否含空行: 某个 <br> 前面(跳过空白文字)紧挨着另一个 <br>
+function hasDoubleBr(el) {
+    for (const br of el.getElementsByTagName('br')) {
+        let p = br.previousSibling;
+        while (p && isBlankText(p)) p = p.previousSibling;
+        if (p && p.nodeName === 'BR') return true;
+    }
+    return false;
+}
+function wrapGroup(nodes) {
+    let a = 0, b = nodes.length;
+    while (a < b && (nodes[a].nodeName === 'BR' || isBlankText(nodes[a]))) a++;
+    while (b > a && (nodes[b - 1].nodeName === 'BR' || isBlankText(nodes[b - 1]))) b--;
+    const part = nodes.slice(a, b);
+    if (!part.length || !hasWords(part.map(n => n.textContent).join(''))) return;
+    const w = document.createElement('span');
+    w.className = PARA_CLASS;
+    part[0].parentNode.insertBefore(w, part[0]);
+    w.append(...part);
+}
+// 容器的子树有变化(站点追加内容, 包括内层元素里追加)时才重新分段; 已包好的段落和译文节点都当作边界, 重复分段不会重复包裹
+const splitSeen = new WeakMap();
+const treeSize = el => el.childNodes.length + ':' + el.getElementsByTagName('*').length;
+function splitParagraphs(box, depth = 0) {
+    if (depth > 10 || (depth === 0 && splitSeen.get(box) === treeSize(box))) return;
+    let group = [];
+    const flush = () => { if (group.length) wrapGroup(group); group = []; };
+    for (const node of Array.from(box.childNodes)) {
+        if (node.nodeType === 3) { group.push(node); continue; }
+        if (node.nodeType !== 1) { flush(); continue; } // 注释等: 当作边界
+        if (node.classList.contains(NODE_CLASS) || node.classList.contains(PARA_CLASS) || node.matches(PARA_BOUNDARY)) { flush(); continue; }
+        if (node.nodeName === 'BR') {
+            const prev = lastSolid(group);
+            if (prev && prev.nodeName === 'BR') flush(); else group.push(node);
+            continue;
+        }
+        // 含块级元素或空行的子元素(也包括 <font>、<strong> 这类包住多段文字的行内元素)再往里拆;
+        // Steam 新版的 role=paragraph 本身就是一段, 不拆(也避免改动 React 管理的节点)
+        const isPara = node.getAttribute('role') === 'paragraph';
+        if (!isPara && (node.querySelector(BLOCK_SEL) || hasDoubleBr(node))) { flush(); splitParagraphs(node, depth + 1); continue; }
+        if (isPara || BLOCK_TAGS.has(node.tagName)) { flush(); continue; }
+        group.push(node);
+    }
+    flush();
+    if (depth === 0) splitSeen.set(box, treeSize(box));
+}
+function paragraphUnits(root, exclude, wrap = true) {
+    if (wrap) splitParagraphs(root);
+    const out = [];
+    for (const el of root.querySelectorAll(LEAF_SEL + ',.' + PARA_CLASS)) {
+        if (el.dataset[MARK] || claimed.has(el) || isOwnNode(el) || el.closest(PARA_SKIP)) continue;
+        // 含块级子元素或已分好段的容器: 由里面的各段分别翻译
+        if (!el.classList.contains(PARA_CLASS) && el.querySelector(BLOCK_SEL + ',.' + PARA_CLASS)) continue;
+        const t = el.textContent;
+        if (!hasWords(t) || RE_SPOILER_LABEL.test(t)) continue;
+        if (exclude && exclude(el)) continue;
+        out.push(el);
+    }
+    return out;
+}
+// roots: 正文容器的选择器, 或返回容器列表的函数; exclude: 额外不翻译的段落
+// wrap: false 时不把零散文字包成段落(React 管理的节点被挪走后, 站点重新渲染会出错), 只翻译现成的段落/标题/列表项
+function paragraphSelector(roots, exclude = null, { wrap = true } = {}) {
+    const getRoots = typeof roots === 'function' ? roots : () => document.querySelectorAll(roots);
+    return () => {
+        const out = new Set();
+        for (const root of getRoots()) {
+            if (isOwnNode(root) || root.closest('[data-' + MARK + ']')) continue; // 整块已经翻译过的容器不再拆
+            for (const el of paragraphUnits(root, exclude, wrap)) out.add(el);
+        }
+        return [...out];
+    };
+}
+
+// Steam 新版活动详情/新闻(React 渲染, 类名是哈希): role=paragraph 段落和 BB_ 开头的小标题/格式类所在的最外层容器就是正文
+function steamEventBodies(scopeSel) {
+    return () => {
+        const set = new Set();
+        for (const scope of document.querySelectorAll(scopeSel)) {
+            for (const el of scope.querySelectorAll('[role=paragraph],[class*="BB_"]')) {
+                if (el.parentElement && !isOwnNode(el)) set.add(el.parentElement);
+            }
+        }
+        const list = [...set];
+        return list.filter(r => !list.some(o => o !== r && o.contains(r)));
+    };
+}
+// 活动标题是只含文字的 a[role=button](「点赞」「分享」等按钮里还有图标); 标题旁的灰色摘要是同级的纯文字 div
+// 只取与正文同在一个活动容器里的按钮(往上 6 层内能找到正文), 新闻页的「加载更多」、筛选标签等不算
+const RE_DATE_LINE = /^(\p{L}{3,9},?\s+)?\p{L}{3,9}\s+\d{1,2}(,\s*\d{4})?(\s*@.*)?$/u;
+function nearEventBody(a) {
+    let p = a.parentElement;
+    for (let i = 0; i < 6 && p; i++, p = p.parentElement) if (p.querySelector('[role=paragraph],[class*="BB_"]')) return true;
+    return false;
+}
+function steamEventTitles(scopeSel) {
+    const textOnly = el => !el.querySelector(':scope > :not(.' + NODE_CLASS + ')');
+    return () => {
+        const out = new Set();
+        for (const scope of document.querySelectorAll(scopeSel)) {
+            for (const a of scope.querySelectorAll('a[role=button]')) {
+                if (ownTextOf(a).length < 4 || !textOnly(a) || a.closest('#global_header,.responsive_header,#footer') || !nearEventBody(a)) continue;
+                const subs = Array.from(a.parentElement ? a.parentElement.children : [])
+                    .filter(d => d !== a && d.tagName === 'DIV' && ownTextOf(d).length >= 20 && textOnly(d) && !RE_DATE_LINE.test(ownTextOf(d)));
+                for (const el of [a, ...subs]) if (!el.dataset[MARK] && !claimed.has(el) && !isOwnNode(el)) out.add(el);
+            }
+        }
+        return [...out];
+    };
+}
+const STEAM_MODAL = '.FullModalOverlay .ModalOverlayContent.active';
+
 
 // Steam 评测里的「评测者的 PC 配置」(系统/CPU/显卡/内存)不翻译:
 // 配置块以「Reviewer's PC Specs:」「评测者的 PC 配置：」小标题开头, 各行带 RAM/VRAM 容量
@@ -1582,15 +1700,25 @@ const rules = [
         matcher: /^https:\/\/store\.steampowered\.com\/app\//,
         options: [
             { name: '简介', selector: baseSelector('.game_description_snippet'), textGetter: baseTextGetter, textSetter: baseTextSetter },
-            // 新式 BBCode 描述按段落/列表项/小标题翻译; 老游戏的纯文本描述整块翻译; 另含抢先体验说明
-            // 整块翻译(长文本自动分段请求), 不逐段插入
-            // noPending: 描述被折叠到 850px, 末尾的「翻译中」动画看不到
-            { name: '关于此游戏', selector: baseSelector('#game_area_description,#devnotes_expander', outermost), textGetter: steamAboutText, textSetter: steamAboutSetter, noReplace: true, noPending: true },
+            // 按段落/列表项/小标题逐段翻译, 老游戏用 <br> 排版的纯文本按空行分段; 另含抢先体验说明; 开头的「About This Game」不翻译
+            { name: '关于此游戏', selector: paragraphSelector('#game_area_description,#devnotes_expander', el => el.matches('#game_area_description > h2:first-child')), textGetter: baseTextGetter, textSetter: baseTextSetter },
             // 活动卡片整体是链接: 只取标题与摘要(div), 日期(span)和 NEWS 标签不翻译
             { name: '近期活动与公告', selector: textBlockSelector('[data-featuretarget="events-row"] a.OtherEvents_EventCtn', { minLen: 6, tags: 'div', allowLinks: true, visibleOnly: true }), textGetter: baseTextGetter, textSetter: baseTextSetter, compact: true, noReplace: true },
             // 新版评测卡片整体是 [role=button]: 只取卡片内文字, 卡片外的「显示 N 篇符合筛选条件的评测」和筛选说明不取
             // 评测者的 PC 配置不翻译
             { name: '用户评测', selector: textBlockSelector('[data-featuretarget="appreviews"]', { minLen: 40, inside: '[role=button]', exclude: isSteamSpecs }, '.review_box .content'), textGetter: baseTextGetter, textSetter: baseTextSetter },
+            // 点开活动卡片后的详情弹窗(可上下滚动浏览多条活动): 标题、摘要、正文逐段翻译
+            { name: '活动详情标题', selector: steamEventTitles(STEAM_MODAL), textGetter: baseTextGetter, textSetter: baseTextSetter, compact: true, noReplace: true, title: true },
+            { name: '活动详情', selector: paragraphSelector(steamEventBodies(STEAM_MODAL), null, { wrap: false }), textGetter: baseTextGetter, textSetter: baseTextSetter, noReplace: true },
+        ],
+    },
+    {
+        // 「查看所有更新」的新闻页与单篇新闻页: 结构与活动详情弹窗相同
+        name: 'steam新闻',
+        matcher: /^https:\/\/store\.steampowered\.com\/news\//,
+        options: [
+            { name: '新闻标题', selector: steamEventTitles('body'), textGetter: baseTextGetter, textSetter: baseTextSetter, compact: true, noReplace: true, title: true },
+            { name: '新闻正文', selector: paragraphSelector(steamEventBodies('body'), null, { wrap: false }), textGetter: baseTextGetter, textSetter: baseTextSetter, noReplace: true },
         ],
     },
     {
@@ -1601,7 +1729,7 @@ const rules = [
             { name: '创意工坊标题', selector: baseSelector('.workshopItemTitle'), textGetter: baseTextGetter, textSetter: workshopTitleSetter, compact: true, small: true, noReplace: true, title: true },
             { name: '创意工坊列表标题', selector: listTitleSelector('a[href*="/sharedfiles/filedetails/?id="]', workshopListFilter), textGetter: listTitleText, textSetter: listTitleSetter((el, span) => el.parentElement.after(span)), noReplace: true, noPending: true, title: true },
             // 模组描述与指南简介都是 #highlightContent; 指南各小节是 .subSectionDesc
-            { name: '创意工坊描述', selector: baseSelector('.workshopItemDescription,#highlightContent,.subSectionDesc', outermost), textGetter: baseTextGetter, textSetter: baseTextSetter },
+            { name: '创意工坊描述', selector: paragraphSelector('.workshopItemDescription,#highlightContent,.subSectionDesc'), textGetter: baseTextGetter, textSetter: baseTextSetter },
             { name: '讨论标题', selector: baseSelector('.forum_op .topic'), textGetter: baseTextGetter, textSetter: baseTextSetter, compact: true, title: true },
             { name: '留言与讨论', selector: baseSelector('.commentthread_comment_text,.forum_op .content'), textGetter: baseTextGetter, textSetter: baseTextSetter },
         ],
@@ -1611,7 +1739,7 @@ const rules = [
         matcher: /^https:\/\/forums\.nexusmods\.com\//,
         options: [
             { name: '帖子标题', selector: baseSelector('h1.ipsType_pageTitle,h1.ipsTitle'), textGetter: baseTextGetter, textSetter: baseTextSetter, compact: true, title: true },
-            { name: '帖子内容', selector: baseSelector('[data-role="commentContent"]', outermost), textGetter: baseTextGetter, textSetter: baseTextSetter },
+            { name: '帖子内容', selector: paragraphSelector('[data-role="commentContent"]'), textGetter: baseTextGetter, textSetter: baseTextSetter },
         ],
     },
     {
@@ -1622,7 +1750,7 @@ const rules = [
             // 模组列表(新版 data-e2eid, 旧版 .tile-name)
             { name: '模组列表标题', selector: listTitleSelector('[data-e2eid="mod-tile-title"],.mod-tile .tile-name a'), textGetter: listTitleText, textSetter: listTitleSetter((el, span) => el.after(span)), noReplace: true, noPending: true, title: true },
             { name: '模组简介', selector: baseSelector('.container.tab-description > p'), textGetter: baseTextGetter, textSetter: baseTextSetter },
-            { name: '模组描述', selector: baseSelector('.mod_description_container'), textGetter: baseTextGetter, textSetter: baseTextSetter },
+            { name: '模组描述', selector: paragraphSelector('.mod_description_container'), textGetter: baseTextGetter, textSetter: baseTextSetter },
             { name: '评论', selector: baseSelector('.comment-content-text'), textGetter: baseTextGetter, textSetter: baseTextSetter },
         ],
     },
@@ -1838,7 +1966,7 @@ function registerMenus() {
         GM_setValue('show_translate_ball', !GM_getValue('show_translate_ball', true));
         Settings.scheduleApply();
     });
-    GM_registerMenuCommand('AI 翻译设置', () => { if (!Panel.ball) initPanel(); if (Panel.openTab) Panel.openTab('global'); });
+    GM_registerMenuCommand('LLM 翻译设置', () => { if (!Panel.ball) initPanel(); if (Panel.openTab) Panel.openTab('global'); });
     GM_registerMenuCommand('清空翻译缓存', () => { Cache.clear(); alert('翻译缓存已清空'); });
 }
 
@@ -2036,14 +2164,14 @@ function initPanel() {
     };
     const engineSelect = (value, onchange, inheritText) => {
         const opts = inheritText ? [h('option', { value: '', textContent: inheritText })] : [];
-        for (const n of [...Object.keys(ENGINES), OFF_ENGINE]) opts.push(h('option', { value: n, textContent: n }));
+        for (const n of [...Object.keys(ENGINES), OFF_ENGINE]) opts.push(h('option', { value: n, textContent: engineDisplay(n) }));
         const s = h('select', { onchange: () => onchange(s.value) }, opts);
         s.value = value;
         if (s.value !== value) s.value = inheritText ? '' : DEFAULT_ENGINE;
         return s;
     };
-    const keyHint = name => (name === AI_ENGINE && !ENGINES[AI_ENGINE].ready() ? 'AI 翻译需要先在「全局设置 → AI 模型翻译」填写接口地址并选择模型' : '');
-    // AI 模型翻译: 填好接口地址(和 Key)后自动获取模型列表; 选好模型后自动测试连接, 并检测能否调节思考程度
+    const keyHint = name => (name === AI_ENGINE && !ENGINES[AI_ENGINE].ready() ? 'LLM 翻译需要先在「全局设置 → LLM 翻译」填写接口地址并选择模型' : '');
+    // LLM 翻译: 填好接口地址(和 Key)后自动获取模型列表; 选好模型后自动测试连接, 并检测能否调节思考程度
     const renderAi = onChange => {
         const st = h('div', { className: 'sub ai-st' });
         const setSt = (text, bad = false) => { st.textContent = text; st.style.color = bad ? 'var(--bad)' : ''; };
@@ -2221,7 +2349,7 @@ function initPanel() {
         fillEffort();
         updWarn();
         if (!aiCfg().base) setSt('支持 OpenAI 兼容接口：OpenAI、DeepSeek、通义千问、Kimi、智谱、OpenRouter、硅基流动、Ollama 等');
-        return h('div', { className: 'sec ai' }, h('div', { className: 'sec-t', textContent: 'AI 模型翻译' }),
+        return h('div', { className: 'sec ai' }, h('div', { className: 'sec-t', textContent: 'LLM 翻译' }),
             field('接口地址', base),
             field('API Key', key), warn,
             field('模型', h('div', { className: 'line' }, combo, fetchBtn)),
@@ -2347,7 +2475,7 @@ function initPanel() {
     const status = h('div', { className: 'status' }, h('span', { className: 'dot' }), statusText);
 
     const foot = h('div', { className: 'foot' },
-        h('button', { type: 'button', className: 'btn', textContent: 'AI 设置', title: '在「全局设置」里配置 AI 模型翻译的接口地址、Key 和模型', onclick: () => show('global') }),
+        h('button', { type: 'button', className: 'btn', textContent: 'LLM 设置', title: '在「全局设置」里配置 LLM 翻译的接口地址、Key 和模型', onclick: () => show('global') }),
         h('button', {
             type: 'button', className: 'btn', textContent: '重试失败项', title: '解除暂停，从选择的引擎重新开始，并重新翻译页面上报错的内容',
             onclick: () => {
