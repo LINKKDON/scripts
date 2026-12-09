@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         翻译机（修复版）
 // @namespace    http://tampermonkey.net/
-// @version      1.5.0
+// @version      1.6.0
 // @description  将常用社交网站的内容翻译为中文，直接请求翻译服务，不经过中间服务器。基于 HolynnChen「翻译机」0.99 修复重构。
 // @author       HolynnChen（原作者）
 // @homepageURL  https://github.com/LINKKDON/scripts
@@ -68,6 +68,7 @@ const BASE_OPTIONS = {
     compress_storage: { declare: '压缩缓存', default_value: false },
     auto_switch: { declare: '失败时自动切换引擎', default_value: true },
     lazy_translate: { declare: '只翻译滚动到附近的内容', default_value: true, site: true },
+    translate_title: { declare: '翻译标题(视频/帖子/模组标题及列表)', default_value: true, site: true },
 };
 // 旧版本可能把开关存成字符串 'true'/'false'
 const normBool = v => (v === 'true' ? true : v === 'false' ? false : v);
@@ -1139,6 +1140,82 @@ function ytTitleSetter(options) {
     baseTextSetter(options);
 }
 
+// 列表里的标题(YouTube 首页/搜索/观看页侧栏、创意工坊浏览页、Nexus 模组列表):
+// 译文放在标题下方, 单行省略(完整译文在悬停提示里), 不撑乱卡片布局; 不改原标题的行数限制
+// 列表卡片常被站点复用(虚拟列表、换页), 记下原文, 文字变了就撤掉旧译文重新翻译
+const listTitleText = e => (e.textContent || '').replace(/\s+/g, ' ').trim();
+const listTrans = new WeakMap(); // 标题元素 → 它的译文节点(译文不在标题元素内部)
+const listReinserts = new WeakMap(); // 译文被站点删掉后重新插入的次数(最多 3 次, 防止和站点来回拉扯)
+function dropListTitle(el) {
+    const n = listTrans.get(el);
+    if (n) n.remove();
+    listTrans.delete(el);
+}
+function listTitleSelector(sel, filter = null) {
+    // cleanOnly: 选项关闭时只做复用检测与清理, 不跑过滤函数、不写属性、不返回元素
+    const fn = (cleanOnly = false) => {
+        const out = [];
+        for (const el of document.querySelectorAll(sel)) {
+            if (isOwnNode(el)) continue;
+            const text = listTitleText(el);
+            if ((el.dataset[MARK] || claimed.has(el)) && el.dataset.translateSrc !== text) { dropListTitle(el); release(el); }
+            // 站点只重新渲染了外层, 译文节点被移除而标题没变: 撤销标记重新插入(命中缓存, 不会再发请求)
+            const n = listTrans.get(el);
+            if (n && !n.isConnected && el.dataset[MARK] && !cleanOnly) {
+                const k = (listReinserts.get(el) || 0) + 1;
+                if (k <= 3) { listReinserts.set(el, k); dropListTitle(el); release(el); }
+            }
+            if (cleanOnly) continue;
+            if (!text || el.dataset[MARK] || claimed.has(el)) continue;
+            if (filter && !filter(el)) continue;
+            el.dataset.translateSrc = text;
+            out.push(el);
+        }
+        return out;
+    };
+    fn.listTitle = true; // 选项关闭时扫描仍调用它来清理复用卡片上的旧译文
+    return fn;
+}
+function listTitleSetter(place) {
+    return ({ element, translatorName, text, rawText, rule, option, error }) => {
+        if (listTitleText(element) !== String(rawText || '')) return; // 请求期间卡片已被复用成别的内容
+        dropListTitle(element);
+        const span = document.createElement('span');
+        span.className = NODE_CLASS;
+        span.dataset[MARK] = 'processed';
+        span.style.cssText = 'display:block;font-size:0.82em;font-weight:normal;font-style:normal;line-height:1.4;margin-top:0.1em;opacity:0.72;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:100%';
+        if (optionSetting('show_info', rule, option)) span.append(engineBadge(translatorName));
+        if (error) {
+            span.append('翻译出错（点击重试）');
+            span.title = error;
+            span.dataset.translateError = '1';
+            span.style.cursor = 'pointer';
+            span.addEventListener('click', ev => { ev.preventDefault(); ev.stopPropagation(); listTrans.delete(element); retryElement(element, span); });
+        } else {
+            span.append(text || '翻译异常');
+            span.title = text || '';
+        }
+        place(element, span);
+        listTrans.set(element, span);
+    };
+}
+// YouTube: 新版卡片(yt-lockup-view-model)取 h3; 搜索结果/旧版卡片取 #video-title, 译文放在所在 h3 之后;
+// h3 外层是横向 flex(搜索结果的 #title-wrapper 里标题和菜单按钮并排)时放到外层之后, 否则译文会挤到标题右边
+const YT_LIST_TITLES = 'yt-lockup-view-model h3,ytd-video-renderer #video-title,ytd-compact-video-renderer #video-title,ytd-rich-grid-media #video-title,ytd-grid-video-renderer #video-title';
+function ytListPlace(el, span) {
+    let host = el.tagName === 'H3' ? el : el.closest('h3') || el;
+    const p = host.parentElement;
+    if (p) {
+        const cs = getComputedStyle(p);
+        if (/flex/.test(cs.display) && !cs.flexDirection.startsWith('column')) host = p;
+    }
+    host.after(span);
+}
+// 创意工坊浏览页(新版, 类名混淆): 标题是放在单行省略容器里的物品链接, 译文放在该容器之后(容器固定一行高并裁剪);
+// 旧版 .workshopItemTitle 由「创意工坊标题」处理
+const workshopListFilter = el => /\/workshop/.test(location.pathname) && !el.querySelector('img,.workshopItemTitle')
+    && !!el.parentElement && getComputedStyle(el.parentElement).textOverflow === 'ellipsis';
+
 const rules = [
     {
         name: '推特通用',
@@ -1167,10 +1244,19 @@ const rules = [
         ],
     },
     {
-        name: 'youtube pc通用',
-        matcher: /^https:\/\/www\.youtube\.com\/(watch|results\?)/,
+        name: 'youtube 社区',
+        matcher: /^https:\/\/(www|m)\.youtube\.com\/(.*?\/community|post)/,
         options: [
-            { name: '视频标题', selector: ytTitleSelector, textGetter: ytTitleText, textSetter: ytTitleSetter, compact: true, small: true, noReplace: true },
+            { name: '评论区', selector: baseSelector('#post #content #content-text,#comment #content #content-text,#replies #content #content-text'), textGetter: baseTextGetter, textSetter: expandSetter },
+        ],
+    },
+    {
+        // 首页、频道、订阅、搜索与观看页都用这条规则(列表标题到处都有); 社区帖子见上一条
+        name: 'youtube pc通用',
+        matcher: /^https:\/\/www\.youtube\.com\/(?!embed\/)/, // 其他网站嵌入的播放器不处理
+        options: [
+            { name: '视频标题', selector: ytTitleSelector, textGetter: ytTitleText, textSetter: ytTitleSetter, compact: true, small: true, noReplace: true, title: true },
+            { name: '列表与侧栏标题', selector: listTitleSelector(YT_LIST_TITLES), textGetter: listTitleText, textSetter: listTitleSetter(ytListPlace), noReplace: true, noPending: true, title: true },
             { name: '评论区', selector: baseSelector('#content>#content-text'), textGetter: baseTextGetter, textSetter: expandSetter },
             { name: '视频简介', selector: baseSelector('#content>#description>.content,.ytd-text-inline-expander>.yt-core-attributed-string'), textGetter: baseTextGetter, textSetter: expandSetter },
             { name: 'CC字幕', selector: baseSelector('.ytp-caption-segment'), textGetter: baseTextGetter, textSetter: baseTextSetter, compact: true, eager: true },
@@ -1185,13 +1271,6 @@ const rules = [
         ],
     },
     {
-        name: 'youtube 社区',
-        matcher: /^https:\/\/(www|m)\.youtube\.com\/(.*?\/community|post)/,
-        options: [
-            { name: '评论区', selector: baseSelector('#post #content #content-text,#comment #content #content-text,#replies #content #content-text'), textGetter: baseTextGetter, textSetter: expandSetter },
-        ],
-    },
-    {
         name: 'facebook通用',
         matcher: /^https:\/\/www\.facebook\.com\/.+/,
         options: [
@@ -1203,7 +1282,7 @@ const rules = [
         name: 'reddit旧版',
         matcher: /^https:\/\/old\.reddit\.com(\/|$)/,
         options: [
-            { name: '帖子标题', selector: baseSelector('.thing.link p.title'), textGetter: firstLinkText('a.title'), textSetter: baseTextSetter, compact: true, noReplace: true },
+            { name: '帖子标题', selector: baseSelector('.thing.link p.title'), textGetter: firstLinkText('a.title'), textSetter: baseTextSetter, compact: true, noReplace: true, title: true },
             { name: '帖子内容', selector: baseSelector('.thing.link .usertext-body > div.md'), textGetter: baseTextGetter, textSetter: baseTextSetter },
             { name: '评论区', selector: baseSelector('.thing.comment .usertext-body > div.md'), textGetter: baseTextGetter, textSetter: baseTextSetter },
         ],
@@ -1213,7 +1292,7 @@ const rules = [
         matcher: /^https:\/\/((www|sh)\.)?reddit\.com(\/|$)/, // old.reddit.com 见上一条规则
         options: [
             // 信息流里标题是链接: 不做替换, 否则点击只会切换原文而无法跳转(与旧版一致)
-            { name: '帖子标题', selector: baseSelector('*[slot=title][id|=post-title]'), textGetter: baseTextGetter, textSetter: baseTextSetter, compact: true, noReplace: true },
+            { name: '帖子标题', selector: baseSelector('*[slot=title][id|=post-title]'), textGetter: baseTextGetter, textSetter: baseTextSetter, compact: true, noReplace: true, title: true },
             { name: '帖子内容', selector: baseSelector('div[slot=text-body]>div>div[id*=-post-rtjson-content]'), textGetter: baseTextGetter, textSetter: baseTextSetter },
             // 评论外层 #t1_xxx-comment-rtjson-content 包着内层 #t1_xxx-post-rtjson-content, 只取外层避免重复翻译
             { name: '评论区', selector: baseSelector('div[slot=comment][id$=-comment-rtjson-content]'), textGetter: baseTextGetter, textSetter: baseTextSetter },
@@ -1264,6 +1343,7 @@ const rules = [
         options: [
             {
                 name: '标题',
+                title: true,
                 selector: baseSelector('.puppeteer_test_question_title>span>span'),
                 textGetter: baseTextGetter,
                 textSetter: options => {
@@ -1302,7 +1382,7 @@ const rules = [
         matcher: /^https:\/\/github\.com\//,
         options: [
             // Issue: bdi.markdown-title; Discussion: h1 .js-issue-title; PR(新版): h1 内类名带 markdownTitle__ 哈希后缀
-            { name: '标题', selector: baseSelector('bdi.markdown-title[data-testid=issue-title],h1 .markdown-title,h1 [class*=markdownTitle]', outermost), textGetter: baseTextGetter, textSetter: baseTextSetter, compact: true, noReplace: true },
+            { name: '标题', selector: baseSelector('bdi.markdown-title[data-testid=issue-title],h1 .markdown-title,h1 [class*=markdownTitle]', outermost), textGetter: baseTextGetter, textSetter: baseTextSetter, compact: true, noReplace: true, title: true },
             { name: '正文与评论', selector: baseSelector(`.markdown-body:not(article) ${GH_BLOCKS}`, githubFilter), textGetter: baseTextGetter, textSetter: baseTextSetter },
             { name: 'README与文档', selector: baseSelector(`article.markdown-body ${GH_BLOCKS}`, githubFilter), textGetter: baseTextGetter, textSetter: baseTextSetter },
         ],
@@ -1319,7 +1399,7 @@ const rules = [
         name: 'hacker news',
         matcher: /^https:\/\/news\.ycombinator\.com\//,
         options: [
-            { name: '标题', selector: baseSelector('span.titleline'), textGetter: firstLinkText(':scope > a'), textSetter: baseTextSetter, compact: true, noReplace: true },
+            { name: '标题', selector: baseSelector('span.titleline'), textGetter: firstLinkText(':scope > a'), textSetter: baseTextSetter, compact: true, noReplace: true, title: true },
             { name: '正文', selector: baseSelector('.toptext'), textGetter: baseTextGetter, textSetter: baseTextSetter },
             { name: '评论', selector: baseSelector('.commtext'), textGetter: baseTextGetter, textSetter: baseTextSetter },
         ],
@@ -1352,10 +1432,11 @@ const rules = [
         matcher: /^https:\/\/steamcommunity\.com\//,
         options: [
             { name: '用户评测', selector: baseSelector('.apphub_CardTextContent,#ReviewText'), textGetter: steamCardText, textSetter: baseTextSetter },
-            { name: '创意工坊标题', selector: baseSelector('.workshopItemTitle'), textGetter: baseTextGetter, textSetter: workshopTitleSetter, compact: true, small: true, noReplace: true },
+            { name: '创意工坊标题', selector: baseSelector('.workshopItemTitle'), textGetter: baseTextGetter, textSetter: workshopTitleSetter, compact: true, small: true, noReplace: true, title: true },
+            { name: '创意工坊列表标题', selector: listTitleSelector('a[href*="/sharedfiles/filedetails/?id="]', workshopListFilter), textGetter: listTitleText, textSetter: listTitleSetter((el, span) => el.parentElement.after(span)), noReplace: true, noPending: true, title: true },
             // 模组描述与指南简介都是 #highlightContent; 指南各小节是 .subSectionDesc
             { name: '创意工坊描述', selector: baseSelector('.workshopItemDescription,#highlightContent,.subSectionDesc', outermost), textGetter: baseTextGetter, textSetter: baseTextSetter },
-            { name: '讨论标题', selector: baseSelector('.forum_op .topic'), textGetter: baseTextGetter, textSetter: baseTextSetter, compact: true },
+            { name: '讨论标题', selector: baseSelector('.forum_op .topic'), textGetter: baseTextGetter, textSetter: baseTextSetter, compact: true, title: true },
             { name: '留言与讨论', selector: baseSelector('.commentthread_comment_text,.forum_op .content'), textGetter: baseTextGetter, textSetter: baseTextSetter },
         ],
     },
@@ -1363,7 +1444,7 @@ const rules = [
         name: 'nexusmods论坛',
         matcher: /^https:\/\/forums\.nexusmods\.com\//,
         options: [
-            { name: '帖子标题', selector: baseSelector('h1.ipsType_pageTitle,h1.ipsTitle'), textGetter: baseTextGetter, textSetter: baseTextSetter, compact: true },
+            { name: '帖子标题', selector: baseSelector('h1.ipsType_pageTitle,h1.ipsTitle'), textGetter: baseTextGetter, textSetter: baseTextSetter, compact: true, title: true },
             { name: '帖子内容', selector: baseSelector('[data-role="commentContent"]', outermost), textGetter: baseTextGetter, textSetter: baseTextSetter },
         ],
     },
@@ -1371,7 +1452,9 @@ const rules = [
         name: 'nexusmods',
         matcher: /^https:\/\/(www\.)?nexusmods\.com\//,
         options: [
-            { name: '模组标题', selector: baseSelector('#pagetitle > h1'), textGetter: baseTextGetter, textSetter: baseTextSetter, compact: true, small: true, noReplace: true },
+            { name: '模组标题', selector: baseSelector('#pagetitle > h1'), textGetter: baseTextGetter, textSetter: baseTextSetter, compact: true, small: true, noReplace: true, title: true },
+            // 模组列表(新版 data-e2eid, 旧版 .tile-name)
+            { name: '模组列表标题', selector: listTitleSelector('[data-e2eid="mod-tile-title"],.mod-tile .tile-name a'), textGetter: listTitleText, textSetter: listTitleSetter((el, span) => el.after(span)), noReplace: true, noPending: true, title: true },
             { name: '模组简介', selector: baseSelector('.container.tab-description > p'), textGetter: baseTextGetter, textSetter: baseTextSetter },
             { name: '模组描述', selector: baseSelector('.mod_description_container'), textGetter: baseTextGetter, textSetter: baseTextSetter },
             { name: '评论', selector: baseSelector('.comment-content-text'), textGetter: baseTextGetter, textSetter: baseTextSetter },
@@ -1514,7 +1597,12 @@ const Scanner = {
         const rule = this.rule;
         if (!rule || !Translator.engine) return;
         for (const option of rule.options) {
-            if (!GM_getValue(`enable_option:${rule.name}-${option.name}`, true)) continue;
+            // 选项关闭或「翻译标题」关闭时跳过; 列表标题仍做一次复用检测, 撤掉被复用卡片上已不对应的旧译文
+            const on = GM_getValue(`enable_option:${rule.name}-${option.name}`, true) && !(option.title && !siteSetting('translate_title', rule));
+            if (!on) {
+                if (option.selector.listTitle) { try { option.selector(true); } catch (e) { /* 忽略 */ } }
+                continue;
+            }
             let elements;
             try { elements = [...new Set(option.selector())]; } catch (err) { console.warn('[翻译机] 选择器出错', option.name, err); continue; }
             for (const el of elements) this.process(el, rule, option);
@@ -1539,7 +1627,7 @@ const Scanner = {
         // 等待期间翻译被关闭、规则或选项被关掉、进入冷却, 或元素被站点复用成别的内容: 撤销标记, 交给之后的扫描重新处理
         let current = rawText;
         try { current = String(option.textGetter(el) || ''); } catch (e) { /* 读取失败时沿用认领时的文本 */ }
-        const enabled = GM_getValue(`enable_option:${rule.name}-${option.name}`, true);
+        const enabled = GM_getValue(`enable_option:${rule.name}-${option.name}`, true) && !(option.title && !siteSetting('translate_title', rule));
         if (!Translator.engine || this.rule !== rule || !enabled || Translator.isDown() || current !== rawText) { release(el); return; }
         const params = { element: el, translatorName: Translator.engineName, rawText, rule, option };
         // 请求较慢时在原文后显示「翻译中」小动画; 字幕等即时内容不显示, 避免闪烁
@@ -1681,9 +1769,12 @@ select{font:inherit;font-size:13px;color:var(--fg);background:var(--soft);border
 .ball[data-state=off]{background:linear-gradient(135deg,#a1a1aa,#71717a);box-shadow:0 2px 6px rgba(0,0,0,.2)}
 .ball[data-state=auto]::after{border-color:#f59e0b}
 .ball[data-state=down]::after{border-color:#ef4444}
-.ball[data-dock=right]{transform:translateX(50%)}
-.ball[data-dock=left]{transform:translateX(-50%)}
-.ball[data-dock]:hover,.ball.dragging{transform:none;opacity:1}
+.ball[data-dock]{opacity:.28;filter:saturate(.35);box-shadow:none}
+.ball[data-dock][data-state=auto],.ball[data-dock][data-state=down]{opacity:.75;filter:none}
+.ball[data-dock=right]{transform:translateX(68%) scale(.85)}
+.ball[data-dock=left]{transform:translateX(-68%) scale(.85)}
+@media (pointer:coarse){.ball[data-dock=right]{transform:translateX(45%) scale(.85)}.ball[data-dock=left]{transform:translateX(-45%) scale(.85)}}
+.ball[data-dock]:hover,.ball.dragging{transform:none;opacity:1;filter:none}
 @media (prefers-color-scheme:dark){.ball{box-shadow:0 2px 10px rgba(0,0,0,.5),inset 0 0 0 1px rgba(255,255,255,.15)}}
 @media (prefers-reduced-motion:reduce){.ball{transition:none}.ball:hover{transform:none}}
 `;
