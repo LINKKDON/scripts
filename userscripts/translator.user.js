@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         翻译机（修复版）
 // @namespace    http://tampermonkey.net/
-// @version      1.13.1
+// @version      1.14.0
 // @description  将常用社交网站的内容翻译为中文，直接请求翻译服务，不经过中间服务器；也可接入自己的大语言模型（LLM，OpenAI 兼容接口）。基于 HolynnChen「翻译机」0.99 修复重构。
 // @author       HolynnChen（原作者）
 // @homepageURL  https://github.com/LINKKDON/scripts
@@ -70,8 +70,88 @@ const BASE_OPTIONS = {
 };
 // 旧版本可能把开关存成字符串 'true'/'false'
 const normBool = v => (v === 'true' ? true : v === 'false' ? false : v);
+
+/* ============================ 设置存储 ============================ */
+// 所有设置的读写都经过 Store: 默认值、键名格式和旧版本设置的迁移只在这里定义
+// 键名格式:
+//   全局设置       <键名>                          如 translate_choice、show_info、ai_model
+//   网站设置       site:<网站id>:<键名>            如 site:steam:translate_choice
+//   规则开关       rule:<规则id>:enabled           如 rule:yt-desktop:enabled
+//   翻译位置开关   opt:<规则id>.<位置id>:enabled   如 opt:steam-store.about:enabled
+//   翻译位置设置   opt:<规则id>.<位置id>:<键名>    如 opt:steam-store.about:show_info
+// 网站/规则/翻译位置的 id 见 SITES 和 rules; 改显示名不影响已保存的设置
+const DEFAULTS = {
+    translate_choice: DEFAULT_ENGINE,
+    show_translate_ball: true,
+    position_top: '9px',
+    position_right: '9px',
+    position_dock: '',
+    ...Object.fromEntries(Object.entries(BASE_OPTIONS).map(([key, def]) => [key, def.default_value])),
+};
+const hasValue = v => v !== null && v !== undefined;
+const Store = {
+    // 未传默认值时取 DEFAULTS, 都没有时返回 null
+    get(key, def) { return GM_getValue(key, def !== undefined ? def : Object.prototype.hasOwnProperty.call(DEFAULTS, key) ? DEFAULTS[key] : null); },
+    has(key) { return hasValue(GM_getValue(key, null)); },
+    // 开关类设置: 未设置视为开启; 与 v1.13 扫描器的判断一致(按真值判断)
+    on(key) { return !!GM_getValue(key, true); },
+    set(key, value) { GM_setValue(key, value); },
+    del(key) { try { GM_deleteValue(key); } catch (e) { /* 忽略 */ } },
+    // 文本类设置: 空值直接删除(回到默认)
+    put(key, value) { if (value) this.set(key, value); else this.del(key); },
+    canListen: typeof GM_addValueChangeListener === 'function',
+    listen(key, fn) { if (this.canListen) GM_addValueChangeListener(key, fn); },
+    key: {
+        site: (site, key) => `site:${site}:${key}`,
+        rule: rule => `rule:${rule.id}:enabled`,
+        opt: (rule, option, key = 'enabled') => `opt:${rule.id}.${option.id}:${key}`,
+    },
+};
+
+// 设置迁移: settings_schema 记录已完成的版本, 每个版本只执行一次; 中途出错时不记录版本, 下次启动重试
+// 只把旧键的值复制到还没有值的新键(不覆盖、不丢失); 重复执行没有副作用
+// v1 保留旧键: 升级时还开着的旧版本页面仍按旧键工作, 退回旧版本时设置也还在; 以后提高 SETTINGS_SCHEMA 时再删除
+// (届时还开着的 v1.13 页面会收到删除通知并回到默认设置, 那一版的更新说明里要提醒刷新旧页面)
+const SETTINGS_SCHEMA = 1;
+// 已移除功能留下的设置: v1.7–1.8 双语字幕, v1.10 移除的 DeepL / Azure / Google Cloud API Key
+const REMOVED_KEYS = ['yt_sub_style', 'yt_sub_pos', 'yt_sub_size', 'enable_option:youtube pc通用-CC字幕', 'apikey:deepl', 'apikey:azure', 'apikey:azure_region', 'apikey:gcloud'];
+function migrateSettings() {
+    if ((Number(Store.get('settings_schema', 0)) || 0) >= SETTINGS_SCHEMA) return false;
+    let copied = 0;
+    const copy = (from, to, keep) => {
+        const v = Store.get(from, null);
+        if (!hasValue(v) || Store.has(to) || (keep && !keep(v))) return;
+        Store.set(to, v);
+        copied++;
+    };
+    // v1(1.14.0): 规则、翻译位置、网站设置的键从中文名改为稳定 id
+    const keys = Object.keys(BASE_OPTIONS);
+    const sites = new Set();
+    for (const r of rules) {
+        const rn = r.legacy || r.name;
+        copy('enable_rule:' + rn, Store.key.rule(r));
+        for (const o of r.options) {
+            const on = `${rn}-${o.legacy || o.name}`;
+            copy('enable_option:' + on, Store.key.opt(r, o));
+            for (const k of keys) copy(`option_setting:${k}:${on}`, Store.key.opt(r, o, k));
+        }
+        if (sites.has(r.site)) continue;
+        sites.add(r.site);
+        const old = SITES[r.site].legacy;
+        // 网站引擎是已移除的引擎时不复制(回到跟随全局)
+        copy(`site_setting:translate_choice:${old}`, Store.key.site(r.site, 'translate_choice'), v => !Object.prototype.hasOwnProperty.call(ENGINE_MIGRATION, v));
+        for (const k of keys) copy(`site_setting:${k}:${old}`, Store.key.site(r.site, k));
+    }
+    for (const k of REMOVED_KEYS) Store.del(k);
+    Store.set('settings_schema', SETTINGS_SCHEMA);
+    if (copied) console.log(`[翻译机] 已把 ${copied} 项设置迁移到新格式`);
+    return true;
+}
+
+// 全局开关的当前值; 设置变化时由 loadCfg 重新读取
 const CFG = {};
-for (const [key, def] of Object.entries(BASE_OPTIONS)) CFG[key] = normBool(GM_getValue(key, def.default_value));
+function loadCfg() { for (const key of Object.keys(BASE_OPTIONS)) CFG[key] = normBool(Store.get(key)); }
+loadCfg();
 
 const enc = encodeURIComponent;
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -363,22 +443,22 @@ function aiBase(raw) {
     } catch (e) { return ''; }
 }
 function aiCfg() {
-    const effort = String(GM_getValue('ai_effort', '') || '');
+    const effort = String(Store.get('ai_effort', '') || '');
     return {
-        base: aiBase(GM_getValue('ai_base', '')),
-        key: String(GM_getValue('apikey:ai', '') || '').trim(),
-        model: String(GM_getValue('ai_model', '') || '').trim(),
+        base: aiBase(Store.get('ai_base', '')),
+        key: String(Store.get('apikey:ai', '') || '').trim(),
+        model: String(Store.get('ai_model', '') || '').trim(),
         effort: AI_EFFORTS.some(([v]) => v === effort) ? effort : '',
     };
 }
 // 每个模型的思考程度能力: { effort: true/false, src: 'meta'(模型列表标明) / 'probe'(测试得出), rejected: [接口拒绝过的档位] }
 let aiCapsMemo = null; // ai_caps 可能有几百个模型: 内存里留一份, 免得每次请求都深拷贝; 其他标签页修改时由 Settings 清掉
-const aiCapsAll = () => { if (!aiCapsMemo) { const v = GM_getValue('ai_caps', null); aiCapsMemo = v && typeof v === 'object' ? v : {}; } return aiCapsMemo; };
+const aiCapsAll = () => { if (!aiCapsMemo) { const v = Store.get('ai_caps', null); aiCapsMemo = v && typeof v === 'object' ? v : {}; } return aiCapsMemo; };
 const aiCaps = model => aiCapsAll()[model] || {};
 function setAiCaps(model, patch) {
     const all = aiCapsAll();
     all[model] = { ...(all[model] || {}), ...patch };
-    GM_setValue('ai_caps', all);
+    Store.set('ai_caps', all);
 }
 function aiHeaders(key) {
     const headers = { 'Content-Type': 'application/json' };
@@ -456,7 +536,7 @@ async function aiListModels(cfg) {
             meta = true;
         }
     }
-    if (meta) GM_setValue('ai_caps', all);
+    if (meta) Store.set('ai_caps', all);
     const chat = ids.filter(id => !AI_NON_CHAT.test(id));
     return [...new Set(chat.length ? chat : ids)].sort();
 }
@@ -731,6 +811,7 @@ function cacheName(name) {
 }
 
 // 已失效/已剔除引擎 -> 迁移目标
+// 以后再移除引擎: 在这里加一项; 读取时会自动回退, 存储里的旧值如需清理, 提高 SETTINGS_SCHEMA 并在 migrateSettings 加一步
 const ENGINE_MIGRATION = {
     '谷歌翻译mobile': '谷歌翻译',
     'Deepl翻译': DEFAULT_ENGINE,
@@ -749,17 +830,17 @@ const ENGINE_MIGRATION = {
 // rule: 当前网站规则; 网站单独指定了引擎(或关闭翻译)时优先使用
 function resolveEngineName(rule = null) {
     if (rule) {
-        const site = GM_getValue(siteKey('translate_choice', rule), '');
+        const site = Store.get(siteKey('translate_choice', rule), '');
         if (site === OFF_ENGINE || ENGINES[site]) return site;
     }
-    let choice = GM_getValue('translate_choice', DEFAULT_ENGINE);
+    let choice = Store.get('translate_choice');
     if (choice !== OFF_ENGINE && !ENGINES[choice]) {
         // 只迁移已知被移除的引擎; 不认识的名字可能是更新版本的脚本(其他标签页已升级)设置的, 本页临时用默认引擎, 不改写保存的选择
         const known = Object.prototype.hasOwnProperty.call(ENGINE_MIGRATION, choice);
         const next = known ? ENGINE_MIGRATION[choice] : DEFAULT_ENGINE;
         if (known) {
             console.log(`[翻译机] 引擎「${choice}」已失效，自动切换为「${next}」`);
-            GM_setValue('translate_choice', next);
+            Store.set('translate_choice', next);
         } else console.warn(`[翻译机] 不认识的引擎「${choice}」（可能由更新版本的脚本设置），本页暂用「${next}」，刷新页面即可更新脚本`);
         choice = next;
     }
@@ -1093,45 +1174,44 @@ function unclamp(el) {
     } catch (e) { /* 忽略 */ }
 }
 
-// 同一网站的多条规则共用一份「本站设置」(如 YouTube 视频页/短视频/社区/直播聊天)
-const SITE_OF = {
-    '推特通用': 'X / Twitter', 'x通用': 'X / Twitter',
-    'youtube 直播聊天': 'YouTube', 'youtube 短视频': 'YouTube', 'youtube pc通用': 'YouTube', 'youtube mobile通用': 'YouTube', 'youtube 社区': 'YouTube',
-    'reddit旧版': 'Reddit', 'reddit通用': 'Reddit',
-    'telegram聊天新': 'Telegram', 'telegram聊天': 'Telegram',
-    'steam商店评测': 'Steam', 'steam新闻': 'Steam', 'steam社区': 'Steam',
-    'nexusmods论坛': 'Nexus Mods', 'nexusmods': 'Nexus Mods',
+// 网站: 同一网站的多条规则共用一份「本站设置」(如 YouTube 视频页/短视频/社区/直播聊天)
+// 键是存储设置用的稳定 id(不要改); label 是面板里的显示名; legacy 是 v1.13 及以前存储键里的网站名, 只用于迁移旧设置
+const SITES = {
+    x: { label: 'X / Twitter', legacy: 'X / Twitter' },
+    youtube: { label: 'YouTube', legacy: 'YouTube' },
+    facebook: { label: 'Facebook', legacy: 'facebook通用' },
+    reddit: { label: 'Reddit', legacy: 'Reddit' },
+    '5ch': { label: '5ch', legacy: '5ch评论' },
+    discord: { label: 'Discord', legacy: 'discord聊天' },
+    telegram: { label: 'Telegram', legacy: 'Telegram' },
+    quora: { label: 'Quora', legacy: 'quora通用' },
+    tiktok: { label: 'TikTok', legacy: 'tiktok评论' },
+    instagram: { label: 'Instagram', legacy: 'instagram评论' },
+    threads: { label: 'Threads', legacy: 'threads' },
+    github: { label: 'GitHub', legacy: 'github' },
+    bsky: { label: 'Bluesky', legacy: 'bsky' },
+    hn: { label: 'Hacker News', legacy: 'hacker news' },
+    twitch: { label: 'Twitch', legacy: 'twitch聊天' },
+    steam: { label: 'Steam', legacy: 'Steam' },
+    nexusmods: { label: 'Nexus Mods', legacy: 'Nexus Mods' },
 };
-function siteOf(rule) { return rule ? SITE_OF[rule.name] || rule.name : ''; }
-function siteKey(key, rule) { return `site_setting:${key}:${siteOf(rule)}`; }
-// 面板里显示的网站名和规则名(存储键仍用原名, 不影响已保存的设置)
-const SITE_LABEL = {
-    'facebook通用': 'Facebook', '5ch评论': '5ch', 'discord聊天': 'Discord', 'quora通用': 'Quora', 'tiktok评论': 'TikTok',
-    'instagram评论': 'Instagram', threads: 'Threads', github: 'GitHub', bsky: 'Bluesky', 'hacker news': 'Hacker News', 'twitch聊天': 'Twitch',
-};
-const RULE_LABEL = {
-    '推特通用': 'twitter.com', 'x通用': 'x.com',
-    'youtube 直播聊天': '直播聊天', 'youtube 短视频': 'Shorts 短视频', 'youtube 社区': '社区帖子', 'youtube pc通用': '桌面版', 'youtube mobile通用': '移动版',
-    'reddit旧版': '旧版 old.reddit', 'reddit通用': '新版',
-    'telegram聊天新': '新版网页', 'telegram聊天': '旧版网页',
-    'steam商店评测': '商店', 'steam新闻': '新闻与公告', 'steam社区': '社区（评测 / 创意工坊 / 讨论）',
-    'nexusmods论坛': '论坛', 'nexusmods': '模组页',
-};
-function siteLabel(rule) { const s = siteOf(rule); return SITE_LABEL[s] || s; }
-function ruleLabel(rule) { return RULE_LABEL[rule.name] || rule.name; }
+function siteOf(rule) { return rule ? rule.site : ''; }
+function siteKey(key, rule) { return Store.key.site(siteOf(rule), key); }
+function siteLabel(rule) { const s = SITES[siteOf(rule)]; return s ? s.label : siteOf(rule); }
+function ruleLabel(rule) { return rule.label || rule.name; }
 
 // 设置的三级覆盖: 翻译位置 > 网站 > 全局; 未单独设置时取上一级
 function siteSetting(key, rule) {
     if (rule) {
-        const v = GM_getValue(siteKey(key, rule), null);
-        if (v !== null && v !== undefined) return normBool(v);
+        const v = Store.get(siteKey(key, rule), null);
+        if (hasValue(v)) return normBool(v);
     }
     return CFG[key];
 }
 
 function optionSetting(key, rule, option) {
-    const v = GM_getValue(`option_setting:${key}:${rule.name}-${option.name}`, null);
-    return v === null || v === undefined ? siteSetting(key, rule) : normBool(v);
+    const v = Store.get(Store.key.opt(rule, option, key), null);
+    return hasValue(v) ? normBool(v) : siteSetting(key, rule);
 }
 
 // 译文前的引擎小标签用英文短名: 必应翻译 → Bing, 有道翻译mobile → Youdao; 多引擎分段时逐个转换
@@ -1233,9 +1313,17 @@ function expandSetter(options) {
 /* ============================ 站点规则 ============================ */
 // 按顺序匹配, 取第一条命中且启用的规则; 更具体的规则必须放在通用规则之前
 
+// 翻译位置: id 是存储设置用的稳定标识(不要改); name 是面板显示名, 也是 v1.13 及以前存储键的一部分, 要改时把原来的 name 写进 legacy(迁移旧设置用)
+// 默认使用通用的读取/插入方式, extra 覆盖或追加字段
+const opt = (id, name, selector, extra) => ({ id, name, selector, textGetter: baseTextGetter, textSetter: baseTextSetter, ...extra });
+// 标题: 译文紧跟原文, 不做替换(多为链接, 替换后点击无法跳转), 受「翻译标题」开关控制
+const TITLE = { compact: true, noReplace: true, title: true };
+// 列表/侧栏里的标题: 专门的读取与插入方式, 不显示「翻译中」动画; place(元素, 译文) 决定译文插在哪
+const listTitleOpt = (id, name, selector, place) => opt(id, name, selector, { textGetter: listTitleText, textSetter: listTitleSetter(place), noReplace: true, noPending: true, title: true });
+
 const twitterOptions = () => [
-    { name: '推文', selector: baseSelector('div[dir="auto"][lang]'), textGetter: baseTextGetter, textSetter: clampFreeSetter },
-    { name: '背景信息', selector: baseSelector('div[data-testid=birdwatch-pivot]>div[dir=ltr]'), textGetter: baseTextGetter, textSetter: clampFreeSetter },
+    opt('tweet', '推文', baseSelector('div[dir="auto"][lang]'), { textSetter: clampFreeSetter }),
+    opt('note', '背景信息', baseSelector('div[data-testid=birdwatch-pivot]>div[dir=ltr]'), { textSetter: clampFreeSetter }),
 ];
 
 const githubParagraphFilter = items => items.filter(i => {
@@ -1644,262 +1732,259 @@ function ytListPlace(el, span) {
 const workshopListFilter = el => /\/workshop/.test(location.pathname) && !el.querySelector('img,.workshopItemTitle')
     && !!el.parentElement && getComputedStyle(el.parentElement).textOverflow === 'ellipsis';
 
+// 规则: id 是存储设置用的稳定标识(不要改); site 对应 SITES; label 是同一网站有多条规则时面板里的显示名
+// name 用于日志, 也是 v1.13 及以前存储键的一部分, 要改时把原来的 name 写进 legacy(迁移旧设置用); 面板显示名请改 label
 const rules = [
     {
-        name: '推特通用',
+        id: 'twitter', site: 'x', name: '推特通用', label: 'twitter.com',
         matcher: /^https:\/\/([a-zA-Z0-9-]+\.)*twitter\.com(\/|$)/,
         options: twitterOptions(),
     },
     {
-        name: 'x通用',
+        id: 'x', site: 'x', name: 'x通用', label: 'x.com',
         matcher: /^https:\/\/([a-zA-Z0-9-]+\.)*x\.com(\/|$)/,
         options: twitterOptions(),
     },
     {
         // 直播聊天: 独立页面或观看页里的聊天 iframe(/live_chat、/live_chat_replay)
-        name: 'youtube 直播聊天',
+        id: 'yt-livechat', site: 'youtube', name: 'youtube 直播聊天', label: '直播聊天',
         matcher: /^https:\/\/www\.youtube\.com\/live_chat/,
         options: [
-            { name: '聊天内容', selector: baseSelector('yt-live-chat-text-message-renderer #message,yt-live-chat-paid-message-renderer #message'), textGetter: baseTextGetter, textSetter: baseTextSetter, compact: true },
+            opt('chat', '聊天内容', baseSelector('yt-live-chat-text-message-renderer #message,yt-live-chat-paid-message-renderer #message'), { compact: true }),
         ],
     },
     {
         // 修复: 原版 PC 通用规则也匹配 /shorts, 导致本规则在 PC 端永不生效
-        name: 'youtube 短视频',
+        id: 'yt-shorts', site: 'youtube', name: 'youtube 短视频', label: 'Shorts 短视频',
         matcher: /^https:\/\/(www|m)\.youtube\.com\/shorts/,
         options: [
-            { name: '评论区', selector: baseSelector('#comment-content #content-text,.comment-content .comment-text,#content>#content-text'), textGetter: baseTextGetter, textSetter: expandSetter },
+            opt('comments', '评论区', baseSelector('#comment-content #content-text,.comment-content .comment-text,#content>#content-text'), { textSetter: expandSetter }),
         ],
     },
     {
-        name: 'youtube 社区',
+        id: 'yt-community', site: 'youtube', name: 'youtube 社区', label: '社区帖子',
         matcher: /^https:\/\/(www|m)\.youtube\.com\/(.*?\/(community|posts)(\/|\?|$)|post\/)/,
         options: [
-            { name: '评论区', selector: baseSelector('#post #content #content-text,#comment #content #content-text,#replies #content #content-text'), textGetter: baseTextGetter, textSetter: expandSetter },
+            opt('comments', '评论区', baseSelector('#post #content #content-text,#comment #content #content-text,#replies #content #content-text'), { textSetter: expandSetter }),
         ],
     },
     {
         // 首页、频道、订阅、搜索与观看页都用这条规则(列表标题到处都有); 社区帖子见上一条
-        name: 'youtube pc通用',
+        id: 'yt-desktop', site: 'youtube', name: 'youtube pc通用', label: '桌面版',
         matcher: /^https:\/\/www\.youtube\.com\/(?!embed\/)/, // 其他网站嵌入的播放器不处理
         options: [
-            { name: '视频标题', selector: ytTitleSelector, textGetter: ytTitleText, textSetter: ytTitleSetter, compact: true, small: true, noReplace: true, title: true },
-            { name: '列表与侧栏标题', selector: listTitleSelector(YT_LIST_TITLES), textGetter: listTitleText, textSetter: listTitleSetter(ytListPlace), noReplace: true, noPending: true, title: true },
-            { name: '评论区', selector: baseSelector('#content>#content-text'), textGetter: baseTextGetter, textSetter: expandSetter },
-            { name: '视频简介', selector: baseSelector('#expanded>.ytd-text-inline-expander>.yt-core-attributed-string,#description-inline-expander #expanded>yt-attributed-string>.ytAttributedStringHost'), textGetter: baseTextGetter, textSetter: expandSetter, noReplace: true },
+            opt('title', '视频标题', ytTitleSelector, { textGetter: ytTitleText, textSetter: ytTitleSetter, ...TITLE, small: true }),
+            listTitleOpt('list-titles', '列表与侧栏标题', listTitleSelector(YT_LIST_TITLES), ytListPlace),
+            opt('comments', '评论区', baseSelector('#content>#content-text'), { textSetter: expandSetter }),
+            opt('description', '视频简介', baseSelector('#expanded>.ytd-text-inline-expander>.yt-core-attributed-string,#description-inline-expander #expanded>yt-attributed-string>.ytAttributedStringHost'), { textSetter: expandSetter, noReplace: true }),
         ],
     },
     {
-        name: 'youtube mobile通用',
+        id: 'yt-mobile', site: 'youtube', name: 'youtube mobile通用', label: '移动版',
         matcher: /^https:\/\/m\.youtube\.com\/watch/,
         options: [
-            { name: '评论区', selector: baseSelector('.comment-text.user-text'), textGetter: baseTextGetter, textSetter: baseTextSetter },
-            { name: '视频简介', selector: longTextSelector('.slim-video-metadata-description', { wrap: false }), textGetter: baseTextGetter, textSetter: baseTextSetter },
+            opt('comments', '评论区', baseSelector('.comment-text.user-text')),
+            opt('description', '视频简介', longTextSelector('.slim-video-metadata-description', { wrap: false })),
         ],
     },
     {
-        name: 'facebook通用',
+        id: 'facebook', site: 'facebook', name: 'facebook通用',
         matcher: /^https:\/\/www\.facebook\.com\/.+/,
         options: [
-            { name: '帖子内容', selector: baseSelector('div[data-ad-comet-preview=message],div[role=article] div[id]'), textGetter: baseTextGetter, textSetter: deferredSetter },
-            { name: '评论区', selector: baseSelector('div[role=article] div>span[dir=auto][lang]'), textGetter: baseTextGetter, textSetter: deferredSetter },
+            opt('posts', '帖子内容', baseSelector('div[data-ad-comet-preview=message],div[role=article] div[id]'), { textSetter: deferredSetter }),
+            opt('comments', '评论区', baseSelector('div[role=article] div>span[dir=auto][lang]'), { textSetter: deferredSetter }),
         ],
     },
     {
-        name: 'reddit旧版',
+        id: 'reddit-old', site: 'reddit', name: 'reddit旧版', label: '旧版 old.reddit',
         matcher: /^https:\/\/old\.reddit\.com(\/|$)/,
         options: [
-            { name: '帖子标题', selector: baseSelector('.thing.link p.title'), textGetter: firstLinkText('a.title'), textSetter: baseTextSetter, compact: true, noReplace: true, title: true },
-            { name: '帖子内容', selector: longTextSelector('.thing.link .usertext-body > div.md'), textGetter: baseTextGetter, textSetter: baseTextSetter },
-            { name: '评论区', selector: longTextSelector('.thing.comment .usertext-body > div.md'), textGetter: baseTextGetter, textSetter: baseTextSetter },
+            opt('title', '帖子标题', baseSelector('.thing.link p.title'), { textGetter: firstLinkText('a.title'), ...TITLE }),
+            opt('body', '帖子内容', longTextSelector('.thing.link .usertext-body > div.md')),
+            opt('comments', '评论区', longTextSelector('.thing.comment .usertext-body > div.md')),
         ],
     },
     {
-        name: 'reddit通用',
+        id: 'reddit', site: 'reddit', name: 'reddit通用', label: '新版',
         matcher: /^https:\/\/((www|sh)\.)?reddit\.com(\/|$)/, // old.reddit.com 见上一条规则
         options: [
             // 信息流里标题是链接: 不做替换, 否则点击只会切换原文而无法跳转(与旧版一致)
-            { name: '帖子标题', selector: baseSelector('*[slot=title][id|=post-title]'), textGetter: baseTextGetter, textSetter: baseTextSetter, compact: true, noReplace: true, title: true },
-            { name: '帖子内容', selector: longTextSelector('div[slot=text-body]>div>div[id*=-post-rtjson-content]', { wrap: false }), textGetter: baseTextGetter, textSetter: baseTextSetter },
+            opt('title', '帖子标题', baseSelector('*[slot=title][id|=post-title]'), TITLE),
+            opt('body', '帖子内容', longTextSelector('div[slot=text-body]>div>div[id*=-post-rtjson-content]', { wrap: false })),
             // 评论外层 #t1_xxx-comment-rtjson-content 包着内层 #t1_xxx-post-rtjson-content, 只取外层避免重复翻译
-            { name: '评论区', selector: longTextSelector('div[slot=comment][id$=-comment-rtjson-content]', { wrap: false }), textGetter: baseTextGetter, textSetter: baseTextSetter },
+            opt('comments', '评论区', longTextSelector('div[slot=comment][id$=-comment-rtjson-content]', { wrap: false })),
         ],
     },
     {
-        name: '5ch评论',
+        id: '5ch', site: '5ch', name: '5ch评论',
         matcher: /^https?:\/\/([a-zA-Z0-9-]+\.)*5ch\.(net|io)\/.*/,
         options: [
-            { name: '标题', selector: baseSelector('#threadtitle,.thread_title'), textGetter: baseTextGetter, textSetter: baseTextSetter, compact: true, title: true },
-            { name: '内容', selector: baseSelector('.threadview_response_body,.post>.post-content'), textGetter: baseTextGetter, textSetter: baseTextSetter },
+            opt('title', '标题', baseSelector('#threadtitle,.thread_title'), { compact: true, title: true }),
+            opt('body', '内容', baseSelector('.threadview_response_body,.post>.post-content')),
         ],
     },
     {
-        name: 'discord聊天',
+        id: 'discord', site: 'discord', name: 'discord聊天',
         matcher: /^https:\/\/((ptb|canary)\.)?discord\.com\/.+/,
         options: [
-            { name: '聊天内容', selector: baseSelector('div[class*=messageContent]'), textGetter: baseTextGetter, textSetter: baseTextSetter },
+            opt('chat', '聊天内容', baseSelector('div[class*=messageContent]')),
         ],
     },
     {
-        name: 'telegram聊天新',
+        id: 'telegram-new', site: 'telegram', name: 'telegram聊天新', label: '新版网页',
         matcher: /^https:\/\/([a-zA-Z0-9-]+\.)*telegram\.org\/(a|z)\//,
         options: [
-            {
-                name: '聊天内容',
-                selector: baseSelector('p.text-content[dir=auto],div.text-content'),
+            opt('chat', '聊天内容', baseSelector('p.text-content[dir=auto],div.text-content'), {
                 textGetter: e => Array.from(e.childNodes).filter(item => !item.className).map(item => (item.nodeName === 'BR' ? '\n' : item.textContent)).join(''),
-                textSetter: baseTextSetter,
-            },
+            }),
         ],
     },
     {
-        name: 'telegram聊天',
+        id: 'telegram-legacy', site: 'telegram', name: 'telegram聊天', label: '旧版网页',
         matcher: /^https:\/\/([a-zA-Z0-9-]+\.)*telegram\.org\/.+/,
         options: [
-            {
-                name: '聊天内容',
-                selector: baseSelector('div.message[dir=auto],div.im_message_text'),
+            opt('chat', '聊天内容', baseSelector('div.message[dir=auto],div.im_message_text'), {
                 textGetter: e => Array.from(e.childNodes).filter(item => !item.className || item.className === 'translatable-message').map(item => item.nodeValue || item.innerText || '').join(' '),
-                textSetter: baseTextSetter,
-            },
+            }),
         ],
     },
     {
-        name: 'quora通用',
+        id: 'quora', site: 'quora', name: 'quora通用',
         matcher: /^https:\/\/www\.quora\.com/,
         options: [
-            {
-                name: '标题',
+            opt('title', '标题', baseSelector('.puppeteer_test_question_title>span>span'), {
                 title: true,
-                selector: baseSelector('.puppeteer_test_question_title>span>span'),
-                textGetter: baseTextGetter,
                 textSetter: options => {
                     const host = options.element.parentNode && options.element.parentNode.parentNode;
                     unclamp(host);
                     baseTextSetter(options);
                 },
-            },
-            { name: '帖子内容', selector: longTextSelector('div.q-text>span>span.q-box:has(p.q-text),div.q-box>div.q-box>div.q-text>span.q-box:has(p.q-text)', { wrap: false }), textGetter: baseTextGetter, textSetter: baseTextSetter },
+            }),
+            opt('body', '帖子内容', longTextSelector('div.q-text>span>span.q-box:has(p.q-text),div.q-box>div.q-box>div.q-text>span.q-box:has(p.q-text)', { wrap: false })),
         ],
     },
     {
-        name: 'tiktok评论',
+        id: 'tiktok', site: 'tiktok', name: 'tiktok评论',
         matcher: /^https:\/\/www\.tiktok\.com/,
         options: [
-            { name: '评论区', selector: baseSelector('p[data-e2e|=comment-level]'), textGetter: baseTextGetter, textSetter: baseTextSetter },
+            opt('comments', '评论区', baseSelector('p[data-e2e|=comment-level]')),
         ],
     },
     {
-        name: 'instagram评论',
+        id: 'instagram', site: 'instagram', name: 'instagram评论',
         matcher: /^https:\/\/www\.instagram\.com/,
         options: [
-            { name: '评论区', selector: baseSelector('li>div>div>div>div>span[dir=auto]'), textGetter: baseTextGetter, textSetter: baseTextSetter },
+            opt('comments', '评论区', baseSelector('li>div>div>div>div>span[dir=auto]')),
         ],
     },
     {
-        name: 'threads',
+        id: 'threads', site: 'threads', name: 'threads',
         matcher: /^https:\/\/www\.threads\.(net|com)/,
         options: [
-            { name: '帖子', selector: baseSelector('div[data-pressable-container=true][data-interactive-id]>div>div:last-child>div>div:has(span[dir=auto]):not(:has(div[role=button]))'), textGetter: baseTextGetter, textSetter: baseTextSetter },
+            opt('posts', '帖子', baseSelector('div[data-pressable-container=true][data-interactive-id]>div>div:last-child>div>div:has(span[dir=auto]):not(:has(div[role=button]))')),
         ],
     },
     {
-        name: 'github',
         // 新版 Issue(React)、PR、Discussion、README 与 .md 文档; 旧版 task-lists 表格结构已不再使用
+        id: 'github', site: 'github', name: 'github',
         matcher: /^https:\/\/github\.com\//,
         options: [
             // Issue: bdi.markdown-title; Discussion: h1 .js-issue-title; PR(新版): h1 内类名带 markdownTitle__ 哈希后缀
-            { name: '标题', selector: baseSelector('bdi.markdown-title[data-testid=issue-title],h1 .markdown-title,h1 [class*=markdownTitle]', outermost), textGetter: baseTextGetter, textSetter: baseTextSetter, compact: true, noReplace: true, title: true },
-            { name: '正文与评论', selector: baseSelector(`.markdown-body:not(article) ${GH_BLOCKS}`, githubFilter), textGetter: baseTextGetter, textSetter: baseTextSetter },
-            { name: 'README与文档', selector: baseSelector(`article.markdown-body ${GH_BLOCKS}`, githubFilter), textGetter: baseTextGetter, textSetter: baseTextSetter },
+            opt('title', '标题', baseSelector('bdi.markdown-title[data-testid=issue-title],h1 .markdown-title,h1 [class*=markdownTitle]', outermost), TITLE),
+            opt('body', '正文与评论', baseSelector(`.markdown-body:not(article) ${GH_BLOCKS}`, githubFilter)),
+            opt('docs', 'README与文档', baseSelector(`article.markdown-body ${GH_BLOCKS}`, githubFilter)),
         ],
     },
     {
-        name: 'bsky',
+        id: 'bsky', site: 'bsky', name: 'bsky',
         matcher: /^https:\/\/bsky\.app/,
         options: [
-            { name: '主页帖子', selector: baseSelector('div[dir=auto][data-testid=postText]'), textGetter: baseTextGetter, textSetter: baseTextSetter },
-            { name: '内容帖子与回复', selector: baseSelector('div[data-testid^="postThreadItem-by"] div[dir=auto][data-word-wrap]'), textGetter: baseTextGetter, textSetter: baseTextSetter },
+            opt('feed', '主页帖子', baseSelector('div[dir=auto][data-testid=postText]')),
+            opt('thread', '内容帖子与回复', baseSelector('div[data-testid^="postThreadItem-by"] div[dir=auto][data-word-wrap]')),
         ],
     },
     {
-        name: 'hacker news',
+        id: 'hn', site: 'hn', name: 'hacker news',
         matcher: /^https:\/\/news\.ycombinator\.com\//,
         options: [
-            { name: '标题', selector: baseSelector('span.titleline'), textGetter: firstLinkText(':scope > a'), textSetter: baseTextSetter, compact: true, noReplace: true, title: true },
-            { name: '正文', selector: longTextSelector('.toptext'), textGetter: baseTextGetter, textSetter: baseTextSetter },
-            { name: '评论', selector: longTextSelector('.commtext'), textGetter: baseTextGetter, textSetter: baseTextSetter },
+            opt('title', '标题', baseSelector('span.titleline'), { textGetter: firstLinkText(':scope > a'), ...TITLE }),
+            opt('body', '正文', longTextSelector('.toptext')),
+            opt('comments', '评论', longTextSelector('.commtext')),
         ],
     },
     {
-        name: 'twitch聊天',
+        id: 'twitch', site: 'twitch', name: 'twitch聊天',
         matcher: /^https:\/\/(www\.|m\.)?twitch\.tv\//,
         options: [
-            { name: '聊天内容', selector: baseSelector('[data-a-target="chat-line-message-body"]'), textGetter: baseTextGetter, textSetter: baseTextSetter, compact: true },
+            opt('chat', '聊天内容', baseSelector('[data-a-target="chat-line-message-body"]'), { compact: true }),
         ],
     },
     {
-        name: 'steam商店评测',
+        id: 'steam-store', site: 'steam', name: 'steam商店评测', label: '商店',
         matcher: /^https:\/\/store\.steampowered\.com\/app\//,
         options: [
-            { name: '简介', selector: baseSelector('.game_description_snippet'), textGetter: baseTextGetter, textSetter: baseTextSetter },
+            opt('snippet', '简介', baseSelector('.game_description_snippet')),
             // 按段落/列表项/小标题逐段翻译, 老游戏用 <br> 排版的纯文本按空行分段; 另含抢先体验说明; 开头的「About This Game」不翻译
-            { name: '关于此游戏', selector: paragraphSelector('#game_area_description,#devnotes_expander', el => el.matches('#game_area_description > h2:first-child')), textGetter: baseTextGetter, textSetter: baseTextSetter },
+            opt('about', '关于此游戏', paragraphSelector('#game_area_description,#devnotes_expander', el => el.matches('#game_area_description > h2:first-child'))),
             // 活动卡片整体是链接: 只取标题与摘要(div), 日期(span)和 NEWS 标签不翻译
-            { name: '近期活动与公告', selector: textBlockSelector('[data-featuretarget="events-row"] a.OtherEvents_EventCtn', { minLen: 6, tags: 'div', allowLinks: true, visibleOnly: true }), textGetter: baseTextGetter, textSetter: baseTextSetter, compact: true, noReplace: true },
+            opt('events', '近期活动与公告', textBlockSelector('[data-featuretarget="events-row"] a.OtherEvents_EventCtn', { minLen: 6, tags: 'div', allowLinks: true, visibleOnly: true }), { compact: true, noReplace: true }),
             // 新版评测卡片整体是 [role=button]: 只取卡片内文字, 卡片外的「显示 N 篇符合筛选条件的评测」和筛选说明不取
             // 评测者的 PC 配置不翻译
-            { name: '用户评测', selector: textBlockSelector('[data-featuretarget="appreviews"]', { minLen: 40, inside: '[role=button]', exclude: isSteamSpecs }, '.review_box .content'), textGetter: baseTextGetter, textSetter: baseTextSetter },
+            opt('reviews', '用户评测', textBlockSelector('[data-featuretarget="appreviews"]', { minLen: 40, inside: '[role=button]', exclude: isSteamSpecs }, '.review_box .content')),
             // 点开活动卡片后的详情弹窗(可上下滚动浏览多条活动): 标题、摘要、正文逐段翻译
-            { name: '活动详情标题', selector: steamEventTitles(STEAM_MODAL), textGetter: baseTextGetter, textSetter: baseTextSetter, compact: true, noReplace: true, title: true },
-            { name: '活动详情', selector: paragraphSelector(steamEventBodies(STEAM_MODAL), null, { wrap: false }), textGetter: baseTextGetter, textSetter: baseTextSetter, noReplace: true },
+            opt('event-title', '活动详情标题', steamEventTitles(STEAM_MODAL), TITLE),
+            opt('event-body', '活动详情', paragraphSelector(steamEventBodies(STEAM_MODAL), null, { wrap: false }), { noReplace: true }),
         ],
     },
     {
         // 「查看所有更新」的新闻页与单篇新闻页: 结构与活动详情弹窗相同
-        name: 'steam新闻',
+        id: 'steam-news', site: 'steam', name: 'steam新闻', label: '新闻与公告',
         matcher: /^https:\/\/store\.steampowered\.com\/news\//,
         options: [
-            { name: '新闻标题', selector: unionSelector(steamEventTitles('body'), steamNewsPageTitle()), textGetter: baseTextGetter, textSetter: steamTitleSetter, compact: true, noReplace: true, title: true },
-            { name: '新闻正文', selector: paragraphSelector(steamEventBodies('body'), null, { wrap: false }), textGetter: baseTextGetter, textSetter: baseTextSetter, noReplace: true },
+            opt('title', '新闻标题', unionSelector(steamEventTitles('body'), steamNewsPageTitle()), { textSetter: steamTitleSetter, ...TITLE }),
+            opt('body', '新闻正文', paragraphSelector(steamEventBodies('body'), null, { wrap: false }), { noReplace: true }),
         ],
     },
     {
-        name: 'steam社区',
+        id: 'steam-community', site: 'steam', name: 'steam社区', label: '社区（评测 / 创意工坊 / 讨论）',
         matcher: /^https:\/\/steamcommunity\.com\//,
         options: [
-            { name: '用户评测', selector: unionSelector(baseSelector('.apphub_CardTextContent'), longTextSelector('#ReviewText')), textGetter: steamCardText, textSetter: baseTextSetter },
-            { name: '创意工坊标题', selector: baseSelector('.workshopItemTitle'), textGetter: baseTextGetter, textSetter: workshopTitleSetter, compact: true, small: true, noReplace: true, title: true },
-            { name: '创意工坊列表标题', selector: listTitleSelector('a[href*="/sharedfiles/filedetails/?id="]', workshopListFilter), textGetter: listTitleText, textSetter: listTitleSetter((el, span) => el.parentElement.after(span)), noReplace: true, noPending: true, title: true },
+            opt('reviews', '用户评测', unionSelector(baseSelector('.apphub_CardTextContent'), longTextSelector('#ReviewText')), { textGetter: steamCardText }),
+            opt('workshop-title', '创意工坊标题', baseSelector('.workshopItemTitle'), { textSetter: workshopTitleSetter, ...TITLE, small: true }),
+            listTitleOpt('workshop-list', '创意工坊列表标题', listTitleSelector('a[href*="/sharedfiles/filedetails/?id="]', workshopListFilter), (el, span) => el.parentElement.after(span)),
             // 模组描述与指南简介都是 #highlightContent; 指南各小节是 .subSectionDesc
-            { name: '创意工坊描述', selector: paragraphSelector('.workshopItemDescription,#highlightContent,.subSectionDesc'), textGetter: baseTextGetter, textSetter: baseTextSetter },
-            { name: '讨论标题', selector: baseSelector('.forum_op .topic'), textGetter: baseTextGetter, textSetter: baseTextSetter, compact: true, title: true },
-            { name: '留言与讨论', selector: unionSelector(longTextSelector('.commentthread_comment_text'), longTextSelector('.forum_op .content')), textGetter: baseTextGetter, textSetter: baseTextSetter },
+            opt('workshop-desc', '创意工坊描述', paragraphSelector('.workshopItemDescription,#highlightContent,.subSectionDesc')),
+            opt('discussion-title', '讨论标题', baseSelector('.forum_op .topic'), { compact: true, title: true }),
+            opt('comments', '留言与讨论', unionSelector(longTextSelector('.commentthread_comment_text'), longTextSelector('.forum_op .content'))),
         ],
     },
     {
-        name: 'nexusmods论坛',
+        id: 'nexus-forums', site: 'nexusmods', name: 'nexusmods论坛', label: '论坛',
         matcher: /^https:\/\/forums\.nexusmods\.com\//,
         options: [
-            { name: '帖子标题', selector: baseSelector('h1.ipsType_pageTitle,h1.ipsTitle'), textGetter: baseTextGetter, textSetter: baseTextSetter, compact: true, title: true },
-            { name: '帖子内容', selector: paragraphSelector('[data-role="commentContent"]'), textGetter: baseTextGetter, textSetter: baseTextSetter },
+            opt('title', '帖子标题', baseSelector('h1.ipsType_pageTitle,h1.ipsTitle'), { compact: true, title: true }),
+            opt('body', '帖子内容', paragraphSelector('[data-role="commentContent"]')),
         ],
     },
     {
-        name: 'nexusmods',
+        id: 'nexus-mods', site: 'nexusmods', name: 'nexusmods', label: '模组页',
         matcher: /^https:\/\/(www\.)?nexusmods\.com\//,
         options: [
-            { name: '模组标题', selector: baseSelector('#pagetitle > h1'), textGetter: baseTextGetter, textSetter: baseTextSetter, compact: true, small: true, noReplace: true, title: true },
+            opt('title', '模组标题', baseSelector('#pagetitle > h1'), { ...TITLE, small: true }),
             // 模组列表(新版 data-e2eid, 旧版 .tile-name)
-            { name: '模组列表标题', selector: listTitleSelector('[data-e2eid="mod-tile-title"],.mod-tile .tile-name a'), textGetter: listTitleText, textSetter: listTitleSetter((el, span) => el.after(span)), noReplace: true, noPending: true, title: true },
-            { name: '模组简介', selector: longTextSelector('.container.tab-description > p'), textGetter: baseTextGetter, textSetter: baseTextSetter },
-            { name: '模组描述', selector: paragraphSelector('.mod_description_container'), textGetter: baseTextGetter, textSetter: baseTextSetter },
-            { name: '评论', selector: baseSelector('.comment-content-text'), textGetter: baseTextGetter, textSetter: baseTextSetter },
+            listTitleOpt('list-titles', '模组列表标题', listTitleSelector('[data-e2eid="mod-tile-title"],.mod-tile .tile-name a'), (el, span) => el.after(span)),
+            opt('summary', '模组简介', longTextSelector('.container.tab-description > p')),
+            opt('description', '模组描述', paragraphSelector('.mod_description_container')),
+            opt('comments', '评论', baseSelector('.comment-content-text')),
         ],
     },
 ];
 
-const GetActiveRule = () => rules.find(item => item.matcher.test(document.location.href) && GM_getValue('enable_rule:' + item.name, true)) || null;
+const ruleEnabled = rule => Store.on(Store.key.rule(rule));
+const optionEnabled = (rule, option) => Store.on(Store.key.opt(rule, option));
+// 翻译位置是否生效: 开关开启, 标题类位置还要求「翻译标题」开启
+const optionActive = (rule, option) => optionEnabled(rule, option) && !(option.title && !siteSetting('translate_title', rule));
+const GetActiveRule = () => rules.find(item => item.matcher.test(document.location.href) && ruleEnabled(item)) || null;
 
 /* ============================ 扫描器(MutationObserver 替代 20ms 轮询) ============================ */
 
@@ -2040,7 +2125,7 @@ const Scanner = {
         if (!rule || !Translator.engine) return;
         for (const option of rule.options) {
             // 选项关闭或「翻译标题」关闭时跳过; 列表标题仍做一次复用检测, 撤掉被复用卡片上已不对应的旧译文
-            const on = GM_getValue(`enable_option:${rule.name}-${option.name}`, true) && !(option.title && !siteSetting('translate_title', rule));
+            const on = optionActive(rule, option);
             if (!on) {
                 if (option.selector.cleanup) { try { option.selector(true); } catch (e) { /* 忽略 */ } }
                 continue;
@@ -2069,7 +2154,7 @@ const Scanner = {
         // 等待期间翻译被关闭、规则或选项被关掉、进入冷却, 或元素被站点复用成别的内容: 撤销标记, 交给之后的扫描重新处理
         let current = rawText;
         try { current = String(option.textGetter(el) || ''); } catch (e) { /* 读取失败时沿用认领时的文本 */ }
-        const enabled = GM_getValue(`enable_option:${rule.name}-${option.name}`, true) && !(option.title && !siteSetting('translate_title', rule));
+        const enabled = optionActive(rule, option);
         if (!Translator.engine || this.rule !== rule || !enabled || Translator.isDown() || current !== rawText) { release(el); return; }
         const params = { element: el, translatorName: Translator.engineName, rawText, rule, option };
         // 请求较慢时在原文后显示「翻译中」小动画; eager / noPending 选项不显示
@@ -2105,13 +2190,13 @@ const Scanner = {
 
 function registerMenus() {
     GM_registerMenuCommand('重置悬浮球位置', () => {
-        GM_setValue('position_top', '9px');
-        GM_setValue('position_right', '9px');
-        GM_setValue('position_dock', '');
+        Store.set('position_top', '9px');
+        Store.set('position_right', '9px');
+        Store.set('position_dock', '');
         Settings.scheduleApply();
     });
     GM_registerMenuCommand('隐藏/显示悬浮球', () => {
-        GM_setValue('show_translate_ball', !GM_getValue('show_translate_ball', true));
+        Store.set('show_translate_ball', !Store.get('show_translate_ball'));
         Settings.scheduleApply();
     });
     GM_registerMenuCommand('LLM 翻译设置', () => { if (!Panel.ball) initPanel(); if (Panel.openTab) Panel.openTab('global'); });
@@ -2282,7 +2367,7 @@ function initPanel() {
     let painters = []; // 三态按钮的「默认·开/关」依赖上一级设置: 设置应用完成后(Settings.apply 末尾)统一重绘
     const applied = () => { Settings.scheduleApply(); say('已应用'); };
 
-    const has = v => v !== null && v !== undefined;
+    const has = hasValue;
     const sw = (checked, onchange) => h('input', { type: 'checkbox', className: 'sw', checked: !!checked, onchange: e => onchange(e.target.checked) });
     const row = (label, control, sub) => h('div', { className: 'row' },
         h('div', { className: 'lbl' }, label, sub ? h('div', { className: 'sub', textContent: sub }) : null), control);
@@ -2294,13 +2379,13 @@ function initPanel() {
             type: 'button',
             textContent: s === 'true' ? '开' : s === 'false' ? '关' : '',
             onclick: () => {
-                if (s === '') GM_deleteValue(gmKey); else GM_setValue(gmKey, s === 'true');
+                if (s === '') Store.del(gmKey); else Store.set(gmKey, s === 'true');
                 paint();
                 applied();
             },
         }));
         const paint = () => {
-            const v = GM_getValue(gmKey, null);
+            const v = Store.get(gmKey, null);
             const cur = has(v) ? String(normBool(v) === true) : '';
             buttons[0].textContent = `${inheritName}·${inherited() ? '开' : '关'}`;
             buttons[0].title = `沿用${inheritName}设置`;
@@ -2325,7 +2410,7 @@ function initPanel() {
         const setSt = (text, bad = false) => { st.textContent = text; st.style.color = bad ? 'var(--bad)' : ''; };
         const errText = err => (err && err.message) || String(err);
         const field = (label, control) => h('div', { className: 'field' }, h('div', { className: 'lbl', textContent: label }), control);
-        const gmStr = k => String(GM_getValue(k, '') || '');
+        const gmStr = k => String(Store.get(k, '') || '');
         const base = h('input', { className: 'inp', type: 'text', spellcheck: false, placeholder: 'https://api.openai.com/v1', value: gmStr('ai_base') });
         const key = h('input', { className: 'inp', type: 'password', autocomplete: 'new-password', placeholder: 'sk-…（本地模型可留空）', value: gmStr('apikey:ai') });
         const model = h('input', { className: 'inp', type: 'text', spellcheck: false, autocomplete: 'off' });
@@ -2357,7 +2442,7 @@ function initPanel() {
             if (f) fetchModels(true).then(() => { if (p) probe(); }); else if (p) probe();
         };
         const changed = () => { Translator.resetFailures(); applied(); if (onChange) onChange(); };
-        const savedModels = () => { const v = GM_getValue('ai_models', null); return Array.isArray(v) ? v : []; };
+        const savedModels = () => { const v = Store.get('ai_models', null); return Array.isArray(v) ? v : []; };
         let items = [], act = -1;
         const MENU_MAX = 200;
         const fillModels = () => {
@@ -2423,7 +2508,7 @@ function initPanel() {
             try {
                 const list = await aiListModels(c);
                 if (aiCfg().base !== c.base) return; // 获取期间地址又改了: 丢弃旧地址的结果
-                GM_setValue('ai_models', list);
+                Store.set('ai_models', list);
                 fillModels();
                 fillEffort();
                 setSt(list.length ? `已获取 ${list.length} 个模型${c.model ? '' : '，请选择一个'}` : '接口没有返回模型，可直接在模型框里输入模型名后按回车', !list.length);
@@ -2449,8 +2534,8 @@ function initPanel() {
         const saveConn = () => {
             const b = base.value.trim(), k = key.value.trim();
             if (b === gmStr('ai_base') && k === gmStr('apikey:ai')) return;
-            if (b) GM_setValue('ai_base', b); else GM_deleteValue('ai_base');
-            if (k) GM_setValue('apikey:ai', k); else GM_deleteValue('apikey:ai');
+            Store.put('ai_base', b);
+            Store.put('apikey:ai', k);
             changed();
             if (b) fetchModels(true);
         };
@@ -2462,7 +2547,7 @@ function initPanel() {
         const commit = v => {
             v = String(v || '').trim();
             if (v === aiCfg().model) return;
-            if (v) GM_setValue('ai_model', v); else GM_deleteValue('ai_model');
+            Store.put('ai_model', v);
             fillEffort();
             changed();
             if (v) probe();
@@ -2489,7 +2574,7 @@ function initPanel() {
         // Esc: 正在搜索模型时只收起列表, 不关闭面板
         popHook = () => (model.getRootNode().activeElement === model ? (model.blur(), true) : false);
         effort.addEventListener('change', () => {
-            if (effort.value) GM_setValue('ai_effort', effort.value); else GM_deleteValue('ai_effort');
+            Store.put('ai_effort', effort.value);
             fillEffort();
             applied();
         });
@@ -2516,9 +2601,9 @@ function initPanel() {
         const engineKey = siteKey('translate_choice', rule);
         const hint = h('div', { className: 'hint' });
         const updateHint = () => { hint.textContent = keyHint(resolveEngineName(rule)); hint.style.display = hint.textContent ? '' : 'none'; };
-        const globalEngine = GM_getValue('translate_choice', DEFAULT_ENGINE);
-        const sel = engineSelect(GM_getValue(engineKey, ''), v => {
-            if (v) GM_setValue(engineKey, v); else GM_deleteValue(engineKey);
+        const globalEngine = Store.get('translate_choice');
+        const sel = engineSelect(Store.get(engineKey, ''), v => {
+            Store.put(engineKey, v);
             updateHint();
             applied();
         }, `跟随全局（${globalEngine}）`);
@@ -2533,10 +2618,10 @@ function initPanel() {
         for (const r of group) {
             const title = group.length > 1 ? `翻译位置 · ${ruleLabel(r)}${r === rule ? '（当前页面）' : ''}` : '翻译位置';
             page.append(sec(title, ...r.options.map(option => {
-                const enableKey = `enable_option:${r.name}-${option.name}`;
-                const extra = adv.map(([key, def]) => row(def.declare, tri(`option_setting:${key}:${r.name}-${option.name}`, () => siteSetting(key, r), '本站')));
+                const enableKey = Store.key.opt(r, option);
+                const extra = adv.map(([key, def]) => row(def.declare, tri(Store.key.opt(r, option, key), () => siteSetting(key, r), '本站')));
                 return h('div', { className: 'opt' },
-                    row(option.name, sw(GM_getValue(enableKey, true), v => { GM_setValue(enableKey, v); applied(); }), option.desc),
+                    row(option.name, sw(optionEnabled(r, option), v => { Store.set(enableKey, v); applied(); }), option.desc),
                     h('details', {}, h('summary', { textContent: '显示方式' }), extra));
             })));
         }
@@ -2547,13 +2632,13 @@ function initPanel() {
         const page = pages.global;
         page.replaceChildren();
         const hint = h('div', { className: 'hint' });
-        const updateHint = () => { hint.textContent = keyHint(GM_getValue('translate_choice', DEFAULT_ENGINE)); hint.style.display = hint.textContent ? '' : 'none'; };
-        const sel = engineSelect(GM_getValue('translate_choice', DEFAULT_ENGINE), v => { GM_setValue('translate_choice', v); updateHint(); applied(); });
+        const updateHint = () => { hint.textContent = keyHint(Store.get('translate_choice')); hint.style.display = hint.textContent ? '' : 'none'; };
+        const sel = engineSelect(Store.get('translate_choice'), v => { Store.set('translate_choice', v); updateHint(); applied(); });
         updateHint();
         page.append(
             sec('翻译引擎', row('默认引擎', sel, '各网站可在「当前网站」里单独指定'), hint),
             renderAi(updateHint),
-            sec('通用', ...Object.entries(BASE_OPTIONS).map(([key, def]) => row(def.declare, sw(CFG[key], v => { GM_setValue(key, v); applied(); })))));
+            sec('通用', ...Object.entries(BASE_OPTIONS).map(([key, def]) => row(def.declare, sw(CFG[key], v => { Store.set(key, v); applied(); })))));
     };
 
     // 网站规则: 树形结构 网站 → 规则(同一网站有多条时) → 翻译位置; 网站的开关会同时开关它下面的所有规则
@@ -2563,9 +2648,9 @@ function initPanel() {
         const page = pages.rules;
         page.replaceChildren();
         const active = Scanner.rule || GetActiveRule();
-        if (!rulesOpened && active) { openNodes.add('site:' + siteOf(active)); openNodes.add('rule:' + active.name); } // 首次打开时展开当前网站
+        if (!rulesOpened && active) { openNodes.add('site:' + siteOf(active)); openNodes.add('rule:' + active.id); } // 首次打开时展开当前网站
         rulesOpened = true;
-        const ruleOn = r => GM_getValue('enable_rule:' + r.name, true) !== false;
+        const ruleOn = ruleEnabled;
         const redraw = () => { applied(); renderRules(); };
         const badge = text => h('span', { className: 'badge', textContent: text });
         const cnt = text => h('span', { className: 'cnt', textContent: text });
@@ -2585,21 +2670,21 @@ function initPanel() {
             return el;
         };
         const optLeaf = (r, option) => {
-            const k = `enable_option:${r.name}-${option.name}`;
+            const k = Store.key.opt(r, option);
             return node('l3', option.name, [option.desc ? h('div', { className: 'sub', textContent: option.desc }) : null],
-                small(GM_getValue(k, true), v => { GM_setValue(k, v); applied(); }), []);
+                small(optionEnabled(r, option), v => { Store.set(k, v); applied(); }), []);
         };
         const ruleNode = r => node('l2' + (ruleOn(r) ? '' : ' dim'), ruleLabel(r),
             [r === active ? badge('当前页面') : null, cnt(`${r.options.length} 个翻译位置`)],
-            sw(ruleOn(r), v => { GM_setValue('enable_rule:' + r.name, v); redraw(); }),
-            r.options.map(o => optLeaf(r, o)), 'rule:' + r.name);
+            sw(ruleOn(r), v => { Store.set(Store.key.rule(r), v); redraw(); }),
+            r.options.map(o => optLeaf(r, o)), 'rule:' + r.id);
         const groups = new Map();
         for (const r of rules) { const s = siteOf(r); if (!groups.has(s)) groups.set(s, []); groups.get(s).push(r); }
         const tree = h('div', { className: 'tree' });
         for (const [s, list] of groups) {
             const on = list.filter(ruleOn).length;
             const single = list.length === 1;
-            const ctl = sw(on === list.length, v => { list.forEach(r => GM_setValue('enable_rule:' + r.name, v)); redraw(); });
+            const ctl = sw(on === list.length, v => { list.forEach(r => Store.set(Store.key.rule(r), v)); redraw(); });
             ctl.indeterminate = on > 0 && on < list.length; // 部分规则开启: 点一下全部开启
             tree.append(node('l1' + (on ? '' : ' dim'), siteLabel(list[0]),
                 [active && siteOf(active) === s ? badge('当前网站') : null, cnt(single ? `${list[0].options.length} 个翻译位置` : `${list.length} 条规则`)],
@@ -2712,9 +2797,9 @@ function initPanel() {
         if (moved) {
             const r = ball.getBoundingClientRect();
             const dock = r.left < DOCK_GAP ? 'left' : viewport().w - r.right < DOCK_GAP ? 'right' : '';
-            GM_setValue('position_dock', dock);
-            GM_setValue('position_right', ball.style.right);
-            GM_setValue('position_top', ball.style.top);
+            Store.set('position_dock', dock);
+            Store.set('position_right', ball.style.right);
+            Store.set('position_top', ball.style.top);
             placeBall(ball);
         } else {
             open();
@@ -2738,13 +2823,13 @@ function viewport() {
 
 // 悬浮球位置: 吸附在左/右边缘时半隐藏(鼠标移上去滑出), 否则按保存的 right/top 放置
 function placeBall(ball) {
-    const dock = GM_getValue('position_dock', '');
+    const dock = Store.get('position_dock');
     const size = ball.offsetWidth || 32;
     const { w: vw, h: vh } = viewport();
-    const top = parseFloat(GM_getValue('position_top', '9px')) || 0;
+    const top = parseFloat(Store.get('position_top')) || 0;
     ball.style.top = Math.min(Math.max(top, 0), Math.max(vh - size, 0)) + 'px';
     // 窗口变窄或换到小屏设备时, 保存的位置也限制在可视范围内
-    const right = Math.min(Math.max(parseFloat(GM_getValue('position_right', '9px')) || 0, 0), Math.max(vw - size, 0));
+    const right = Math.min(Math.max(parseFloat(Store.get('position_right')) || 0, 0), Math.max(vw - size, 0));
     if (dock === 'left' || dock === 'right') ball.dataset.dock = dock; else delete ball.dataset.dock;
     ball.style.left = dock === 'left' ? '0px' : 'auto';
     ball.style.right = dock === 'left' ? 'auto' : dock === 'right' ? '0px' : right + 'px';
@@ -2759,7 +2844,7 @@ const Panel = {
     // withPosition: 只在设置变更时同步位置, 避免拖动途中被状态刷新拉回原位
     sync(withPosition = false) {
         if (!IS_TOP || !this.ball) return;
-        const show = GM_getValue('show_translate_ball', true);
+        const show = Store.get('show_translate_ball');
         this.ball.style.display = !show || (CFG.fullscrenn_hidden && document.fullscreenElement) ? 'none' : 'flex';
         if (!show) this.mask.style.display = 'none';
         if (withPosition) {
@@ -2769,7 +2854,7 @@ const Panel = {
         const down = T.isDown();
         const auto = !!(T.preferred && T.engineName && T.engineName !== T.preferred);
         const rule = Scanner.rule || GetActiveRule();
-        const savedSite = rule ? GM_getValue(siteKey('translate_choice', rule), '') : '';
+        const savedSite = rule ? Store.get(siteKey('translate_choice', rule), '') : '';
         // 网站引擎存的是已移除的引擎名时实际会回退到全局引擎, 状态里不能再显示「本站单独设置」
         const siteEngine = savedSite && (savedSite === OFF_ENGINE || ENGINES[savedSite]) ? savedSite : '';
         const msg = !T.preferred ? (siteEngine === OFF_ENGINE ? '本站已关闭翻译' : '翻译已关闭')
@@ -2789,27 +2874,27 @@ const Panel = {
 const Settings = {
     timer: null,
     init() {
-        if (typeof GM_addValueChangeListener !== 'function') return; // 不支持监听时, 面板和菜单仍会直接调用 scheduleApply
+        if (!Store.canListen) return; // 不支持监听时, 面板和菜单仍会直接调用 scheduleApply
         // 网站级键全部监听: 其他标签页改了网站设置时, 本页面板的三态按钮也能同步刷新
         const siteKeys = ['translate_choice', ...Object.keys(BASE_OPTIONS).filter(k => BASE_OPTIONS[k].site)];
-        const keys = [...Object.keys(BASE_OPTIONS), 'translate_choice', 'ai_base', 'apikey:ai', 'ai_model', 'show_translate_ball', 'position_top', 'position_right', 'position_dock', ...rules.map(r => 'enable_rule:' + r.name),
-            ...[...new Set(rules.map(siteOf))].flatMap(s => siteKeys.map(k => `site_setting:${k}:${s}`))];
-        for (const key of keys) GM_addValueChangeListener(key, () => this.scheduleApply());
+        const keys = [...Object.keys(BASE_OPTIONS), 'translate_choice', 'ai_base', 'apikey:ai', 'ai_model', 'show_translate_ball', 'position_top', 'position_right', 'position_dock', ...rules.map(r => Store.key.rule(r)),
+            ...[...new Set(rules.map(siteOf))].flatMap(s => siteKeys.map(k => Store.key.site(s, k)))];
+        for (const key of keys) Store.listen(key, () => this.scheduleApply());
         // 其他标签页修好了 AI 配置: 本页立即解除因配置错误进入的暂停
-        for (const key of ['ai_base', 'apikey:ai', 'ai_model']) GM_addValueChangeListener(key, (k, o, n, remote) => { if (remote && Translator.preferred === AI_ENGINE) Translator.resetFailures(); });
-        GM_addValueChangeListener('ai_caps', (k, o, n, remote) => { if (remote) aiCapsMemo = null; });
+        for (const key of ['ai_base', 'apikey:ai', 'ai_model']) Store.listen(key, (k, o, n, remote) => { if (remote && Translator.preferred === AI_ENGINE) Translator.resetFailures(); });
+        Store.listen('ai_caps', (k, o, n, remote) => { if (remote) aiCapsMemo = null; });
     },
     scheduleApply() {
         if (this.timer) return;
         this.timer = setTimeout(() => { this.timer = null; this.apply(); }, 50);
     },
     apply() {
-        for (const [key, def] of Object.entries(BASE_OPTIONS)) CFG[key] = normBool(GM_getValue(key, def.default_value));
+        loadCfg();
         syncEngine();
         if (!siteSetting('lazy_translate', GetActiveRule())) Lazy.flush();
         Scanner.start(); // 未启动则启动, 已启动则按新的规则开关重新匹配并重扫
         if (IS_TOP) {
-            if (!Panel.ball && GM_getValue('show_translate_ball', true)) initPanel();
+            if (!Panel.ball && Store.get('show_translate_ball')) initPanel();
             else Panel.sync(true);
         }
         if (Panel.repaint) Panel.repaint(); // 面板里「默认·开/关」按新设置重绘
@@ -2830,17 +2915,16 @@ function syncEngine() {
 
 async function bootstrap() {
     if (typeof __TEST__ !== 'undefined') return; // 测试环境只加载定义
+    // 必须最先执行: 之后读写的都是新格式的键; 迁移出错不影响启动(未记录版本, 下次重试)
+    try { migrateSettings(); } catch (err) { console.error('[翻译机] 设置迁移失败', err); }
     if (IS_TOP) registerMenus();
     await Cache.init();
-    // 清理已移除功能留下的设置: v1.7–1.8 双语字幕, v1.10 移除的 DeepL / Azure / Google Cloud API Key
-    for (const k of ['yt_sub_style', 'yt_sub_pos', 'yt_sub_size', 'enable_option:youtube pc通用-CC字幕', 'apikey:deepl', 'apikey:azure', 'apikey:azure_region', 'apikey:gcloud']) { try { GM_deleteValue(k); } catch (e) { /* 忽略 */ } }
-    for (const r of rules) { const k = siteKey('translate_choice', r); const v = GM_getValue(k, ''); if (v && Object.prototype.hasOwnProperty.call(ENGINE_MIGRATION, v)) { try { GM_deleteValue(k); } catch (e) { /* 忽略 */ } } }
     const name = resolveEngineName(GetActiveRule());
     Translator.use(name === OFF_ENGINE ? null : name);
     // 始终启动: 全局或本站关闭时也要监听站内跳转, 跳到单独开启了翻译的网站/页面后才能开始翻译
     Scanner.start();
     if (!Translator.engine) console.log('[翻译机] 翻译已关闭');
-    if (IS_TOP && !Panel.ball && GM_getValue('show_translate_ball', true)) initPanel(); // 启动期间菜单可能已创建过面板
+    if (IS_TOP && !Panel.ball && Store.get('show_translate_ball')) initPanel(); // 启动期间菜单可能已创建过面板
     // 冷却结束、切换引擎: 重扫页面并刷新悬浮球状态
     Translator.onChange(() => { Scanner.schedule(); Panel.sync(); });
     Settings.init();
