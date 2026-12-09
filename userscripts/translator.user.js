@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         翻译机（修复版）
 // @namespace    http://tampermonkey.net/
-// @version      1.6.1
+// @version      1.7.0
 // @description  将常用社交网站的内容翻译为中文，直接请求翻译服务，不经过中间服务器。基于 HolynnChen「翻译机」0.99 修复重构。
 // @author       HolynnChen（原作者）
 // @homepageURL  https://github.com/LINKKDON/scripts
@@ -1141,7 +1141,7 @@ function ytTitleSetter(options) {
 }
 
 // 列表里的标题(YouTube 首页/搜索/观看页侧栏、创意工坊浏览页、Nexus 模组列表):
-// 译文放在标题下方, 单行省略(完整译文在悬停提示里), 不撑乱卡片布局; 不改原标题的行数限制
+// 译文放在标题下方, 自动换行、最多 3 行(超出省略, 完整译文在悬停提示里), 不撑乱卡片布局; 不改原标题的行数限制
 // 列表卡片常被站点复用(虚拟列表、换页), 记下原文, 文字变了就撤掉旧译文重新翻译
 const listTitleText = e => (e.textContent || '').replace(/\s+/g, ' ').trim();
 const listTrans = new WeakMap(); // 标题元素 → 它的译文节点(译文不在标题元素内部)
@@ -1183,7 +1183,7 @@ function listTitleSelector(sel, filter = null) {
         }
         return out;
     };
-    fn.listTitle = true; // 选项关闭时扫描仍调用它来清理复用卡片上的旧译文
+    fn.cleanup = true; // 选项关闭时扫描仍调用它来清理复用卡片上的旧译文
     return fn;
 }
 function listTitleSetter(place) {
@@ -1193,7 +1193,8 @@ function listTitleSetter(place) {
         const span = document.createElement('span');
         span.className = NODE_CLASS;
         span.dataset[MARK] = 'processed';
-        span.style.cssText = 'display:block;font-size:0.82em;font-weight:normal;font-style:normal;line-height:1.4;margin-top:0.1em;opacity:0.72;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:100%';
+        // 之前是单行省略, 侧栏较窄时译文只剩半句; 改为换行, 最多 3 行
+        span.style.cssText = 'display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:3;overflow:hidden;font-size:0.82em;font-weight:normal;font-style:normal;line-height:1.4;margin-top:0.1em;opacity:0.72;white-space:normal;overflow-wrap:anywhere;max-width:100%';
         const color = textColorOf(element);
         if (color) span.style.color = color;
         if (optionSetting('show_info', rule, option)) span.append(engineBadge(translatorName));
@@ -1222,6 +1223,138 @@ function ytListPlace(el, span) {
         if (/flex/.test(cs.display) && !cs.flexDirection.startsWith('column')) host = p;
     }
     host.after(span);
+}
+
+// YouTube 双语字幕: 以整条字幕(.caption-window 里所有行)为单位翻译, 译文画在字幕框上方或下方。
+// 不再把译文塞进 .ytp-caption-segment: YouTube 把一句话拆成多行显示, 逐行翻译只得到碎片; 字幕框宽度也是按原文定死的
+const SUB_SETTINGS = [
+    { key: 'yt_sub_style', label: '字幕样式', def: 'custom', choices: [['custom', '醒目（黄字描边）'], ['native', '跟随 YouTube 字幕样式']] },
+    { key: 'yt_sub_pos', label: '译文位置', def: 'above', choices: [['above', '原文上方'], ['below', '原文下方']] },
+    { key: 'yt_sub_size', label: '译文字号', def: 'm', choices: [['s', '小'], ['m', '中'], ['l', '大']] },
+];
+const SUB_SCALE = { s: 0.95, m: 1.15, l: 1.4 }; // 相对原字幕字号
+// 下拉选项的取值, 存储里是无效值时用默认值
+const choiceOf = spec => { const v = GM_getValue(spec.key, spec.def); return spec.choices.some(([c]) => c === v) ? v : spec.def; };
+const subSetting = key => choiceOf(SUB_SETTINGS.find(s => s.key === key));
+const subText = win => Array.from(win.querySelectorAll('.ytp-caption-segment')).filter(s => !isOwnNode(s))
+    .map(s => s.textContent || '').join(' ').replace(/\s+/g, ' ').trim();
+// 字幕框 → 译文节点. 字幕框自身是 overflow:hidden, 译文挂在字幕容器(.ytp-caption-window-container)上, 按字幕框位置定位;
+// 字幕框会被 YouTube 删掉, 所以用 Map 记住, 每次扫描清理孤儿译文
+const subTrans = new Map();
+const subSeen = new WeakMap();  // 字幕框 → { text, since, first }: 判断文字是否已稳定
+const SUB_STABLE = 300, SUB_MAX_WAIT = 1500;
+let subTimer = null;
+function dropSub(win) {
+    const n = subTrans.get(win);
+    if (n) n.remove();
+    subTrans.delete(win);
+}
+// 字幕样式设置变更: 撤掉已显示的译文, 下次扫描按新样式重画(命中缓存, 不再请求)
+function refreshSubs() {
+    for (const win of [...subTrans.keys()]) { dropSub(win); release(win); }
+}
+// 只在字幕设置或翻译开关/引擎变化时重画, 拖动悬浮球等无关设置变更不让字幕闪一下
+let lastSubSig = null;
+function refreshSubsIfChanged() {
+    const sig = SUB_SETTINGS.map(choiceOf).join('|') + '|' + (Translator.engine ? Translator.engineName : '');
+    if (sig === lastSubSig) return;
+    lastSubSig = sig;
+    refreshSubs();
+}
+// 全屏/窗口缩放后字幕框位置和大小会变, 译文跟着重新对齐
+let subAlignTimer = null;
+function realignSubs() {
+    clearTimeout(subAlignTimer);
+    subAlignTimer = setTimeout(() => { for (const [win, box] of subTrans) if (win.isConnected) placeSub(win, box); }, 150);
+}
+if (typeof window.addEventListener === 'function') {
+    window.addEventListener('resize', realignSubs);
+    document.addEventListener('fullscreenchange', realignSubs);
+}
+// 把译文放到字幕框正上方/正下方(字幕框行数、位置变化后每次扫描都重新对齐)
+function placeSub(win, box) {
+    const cont = win.closest('.ytp-caption-window-container') || win.parentElement;
+    if (!cont) return;
+    if (box.parentElement !== cont) cont.append(box);
+    const c = cont.getBoundingClientRect(), w = win.getBoundingClientRect();
+    const below = box.dataset.subPos === 'below' || win.classList.contains('ytp-caption-window-top'); // 字幕在画面顶部时只能放下方
+    // 以字幕框中线居中; 字幕框靠近左右边缘时往里收, 译文不超出画面
+    const half = box.offsetWidth / 2;
+    let x = w.left + w.width / 2 - c.left;
+    if (c.width > half * 2 + 8) x = Math.min(Math.max(x, half + 4), c.width - half - 4);
+    box.style.left = Math.round(x) + 'px';
+    if (below) { box.style.top = Math.round(w.bottom - c.top + 2) + 'px'; box.style.bottom = ''; }
+    else { box.style.bottom = Math.round(c.bottom - w.top + 2) + 'px'; box.style.top = ''; }
+}
+function subtitleSelector(cleanOnly = false) {
+    const out = [];
+    const now = Date.now();
+    let wait = Infinity;
+    // 字幕框已被删除(一句结束、关闭字幕)或被清空: 撤掉它的译文
+    for (const win of [...subTrans.keys()]) {
+        if (cleanOnly || !win.isConnected || !subText(win)) { dropSub(win); release(win); }
+    }
+    if (cleanOnly) return out;
+    for (const win of document.querySelectorAll('.caption-window')) {
+        const text = subText(win);
+        const src = win.dataset.translateSrc || '';
+        if ((win.dataset[MARK] || claimed.has(win)) && src !== text) {
+            // 自动生成字幕逐词增长时先保留上一段译文, 等新译文到了再替换(否则译文一闪一闪); 换成别的句子则立即撤掉
+            if (!src || !text.startsWith(src)) dropSub(win);
+            release(win);
+        }
+        const n = subTrans.get(win);
+        if (n) placeSub(win, n); // 也负责把被重绘掉的译文放回去
+        if (!text || win.dataset[MARK] || claimed.has(win)) { subSeen.delete(win); continue; }
+        // 文字稳定 300ms 再翻译(最多等 1.5s), 自动生成字幕每多一个词就请求一次太浪费
+        let s = subSeen.get(win);
+        if (!s || s.text !== text) { s = { text, since: now, first: s ? s.first : now }; subSeen.set(win, s); }
+        const left = Math.min(SUB_STABLE - (now - s.since), SUB_MAX_WAIT - (now - s.first));
+        if (left > 0) { wait = Math.min(wait, left); continue; }
+        subSeen.delete(win);
+        win.dataset.translateSrc = text;
+        out.push(win);
+    }
+    if (wait !== Infinity && !subTimer) subTimer = setTimeout(() => { subTimer = null; Scanner.schedule(); }, wait);
+    return out;
+}
+subtitleSelector.cleanup = true; // 选项关闭时撤掉已显示的字幕译文
+function subtitleSetter({ element: win, text, rawText, error }) {
+    if (error) return; // 字幕报错不显示(会挡画面), 换句后自动重试
+    if (subText(win) !== String(rawText || '')) return; // 请求期间已经换成下一句
+    dropSub(win);
+    const seg = win.querySelector('.ytp-caption-segment');
+    const cs = seg ? getComputedStyle(seg) : null;
+    const size = ((cs && parseFloat(cs.fontSize)) || 18) * SUB_SCALE[subSetting('yt_sub_size')];
+    const player = win.closest('.html5-video-player');
+    const maxW = player ? Math.round(player.clientWidth * 0.92) : 640;
+    const box = document.createElement('div');
+    box.className = NODE_CLASS;
+    box.dataset[MARK] = 'processed';
+    box.dataset.subPos = subSetting('yt_sub_pos');
+    box.style.cssText = 'position:absolute;z-index:41;transform:translateX(-50%);width:max-content;text-align:center;pointer-events:none;'
+        + 'white-space:normal;overflow-wrap:anywhere;line-height:1.35';
+    box.style.maxWidth = maxW + 'px';
+    const inner = document.createElement('span');
+    inner.textContent = text || '';
+    inner.style.fontSize = size.toFixed(1) + 'px';
+    if (cs) inner.style.fontFamily = cs.fontFamily;
+    if (subSetting('yt_sub_style') === 'native' && cs) {
+        // 跟随 YouTube 字幕设置(颜色、背景、字体、边缘效果都取自原字幕)
+        inner.style.color = cs.color;
+        inner.style.backgroundColor = cs.backgroundColor;
+        inner.style.textShadow = cs.textShadow;
+        inner.style.padding = '0 0.25em';
+        inner.style.boxDecorationBreak = 'clone';
+        inner.style.webkitBoxDecorationBreak = 'clone';
+    } else {
+        inner.style.color = '#ffd400';
+        inner.style.fontWeight = '600';
+        inner.style.textShadow = '0 0 2px #000,0 0 3px #000,1px 1px 2px #000,-1px -1px 2px #000,1px -1px 2px #000,-1px 1px 2px #000';
+    }
+    box.append(inner);
+    subTrans.set(win, box);
+    placeSub(win, box);
 }
 // 创意工坊浏览页(新版, 类名混淆): 标题是放在单行省略容器里的物品链接, 译文放在该容器之后(容器固定一行高并裁剪);
 // 旧版 .workshopItemTitle 由「创意工坊标题」处理
@@ -1271,7 +1404,7 @@ const rules = [
             { name: '列表与侧栏标题', selector: listTitleSelector(YT_LIST_TITLES), textGetter: listTitleText, textSetter: listTitleSetter(ytListPlace), noReplace: true, noPending: true, title: true },
             { name: '评论区', selector: baseSelector('#content>#content-text'), textGetter: baseTextGetter, textSetter: expandSetter },
             { name: '视频简介', selector: baseSelector('#content>#description>.content,.ytd-text-inline-expander>.yt-core-attributed-string'), textGetter: baseTextGetter, textSetter: expandSetter },
-            { name: 'CC字幕', selector: baseSelector('.ytp-caption-segment'), textGetter: baseTextGetter, textSetter: baseTextSetter, compact: true, eager: true },
+            { name: 'CC字幕', desc: '双语字幕，整句翻译', selector: subtitleSelector, textGetter: subText, textSetter: subtitleSetter, eager: true, noPending: true, settings: SUB_SETTINGS },
         ],
     },
     {
@@ -1597,6 +1730,7 @@ const Scanner = {
         if (next !== this.rule) {
             console.log(next ? `[翻译机] ${reason}改为使用【${next.name}】规则` : `[翻译机] ${reason}当前无匹配规则`);
             this.rule = next;
+            refreshSubs(); // 换到不含字幕选项的规则(如 /shorts)后没人再清理旧字幕译文
             syncEngine(); // 不同网站可能单独指定了引擎
         }
         this.schedule();
@@ -1612,7 +1746,7 @@ const Scanner = {
             // 选项关闭或「翻译标题」关闭时跳过; 列表标题仍做一次复用检测, 撤掉被复用卡片上已不对应的旧译文
             const on = GM_getValue(`enable_option:${rule.name}-${option.name}`, true) && !(option.title && !siteSetting('translate_title', rule));
             if (!on) {
-                if (option.selector.listTitle) { try { option.selector(true); } catch (e) { /* 忽略 */ } }
+                if (option.selector.cleanup) { try { option.selector(true); } catch (e) { /* 忽略 */ } }
                 continue;
             }
             let elements;
@@ -1863,6 +1997,13 @@ function initPanel() {
         return s;
     };
     const keyHint = name => (/需Key/.test(name) ? '该引擎需要 API Key，请点击下方「API Key」填写' : '');
+    // 多选一的设置(如双语字幕样式)
+    const choiceSelect = spec => {
+        const s = h('select', { onchange: () => { GM_setValue(spec.key, s.value); applied(); } },
+            spec.choices.map(([v, label]) => h('option', { value: v, textContent: label })));
+        s.value = choiceOf(spec);
+        return s;
+    };
 
     const pages = { site: h('div', { className: 'page' }), global: h('div', { className: 'page' }), rules: h('div', { className: 'page' }) };
 
@@ -1893,10 +2034,13 @@ function initPanel() {
             const title = group.length > 1 ? `翻译位置 · ${r.name}${r === rule ? '（当前页面）' : ''}` : '翻译位置';
             page.append(sec(title, ...r.options.map(option => {
                 const enableKey = `enable_option:${r.name}-${option.name}`;
+                // 自带专用设置的位置(双语字幕)显示这些设置; 「显示翻译源/替换式翻译」对它不适用
+                const extra = option.settings
+                    ? option.settings.map(spec => row(spec.label, choiceSelect(spec)))
+                    : adv.map(([key, def]) => row(def.declare, tri(`option_setting:${key}:${r.name}-${option.name}`, () => siteSetting(key, r), '本站')));
                 return h('div', { className: 'opt' },
-                    row(option.name, sw(GM_getValue(enableKey, true), v => { GM_setValue(enableKey, v); applied(); })),
-                    h('details', {}, h('summary', { textContent: '显示方式' }),
-                        adv.map(([key, def]) => row(def.declare, tri(`option_setting:${key}:${r.name}-${option.name}`, () => siteSetting(key, r), '本站')))));
+                    row(option.name, sw(GM_getValue(enableKey, true), v => { GM_setValue(enableKey, v); applied(); }), option.desc),
+                    h('details', {}, h('summary', { textContent: option.settings ? '字幕设置' : '显示方式' }), extra));
             })));
         }
     };
@@ -2105,6 +2249,7 @@ const Settings = {
         // 网站级键全部监听: 其他标签页改了网站设置时, 本页面板的三态按钮也能同步刷新
         const siteKeys = ['translate_choice', ...Object.keys(BASE_OPTIONS).filter(k => BASE_OPTIONS[k].site)];
         const keys = [...Object.keys(BASE_OPTIONS), 'translate_choice', 'show_translate_ball', 'position_top', 'position_right', 'position_dock', ...rules.map(r => 'enable_rule:' + r.name),
+            ...SUB_SETTINGS.map(s => s.key),
             ...[...new Set(rules.map(siteOf))].flatMap(s => siteKeys.map(k => `site_setting:${k}:${s}`))];
         for (const key of keys) GM_addValueChangeListener(key, () => this.scheduleApply());
     },
@@ -2115,6 +2260,7 @@ const Settings = {
     apply() {
         for (const [key, def] of Object.entries(BASE_OPTIONS)) CFG[key] = normBool(GM_getValue(key, def.default_value));
         syncEngine();
+        refreshSubsIfChanged(); // 字幕样式或翻译开关变了: 已显示的字幕译文按新设置重画
         if (!siteSetting('lazy_translate', GetActiveRule())) Lazy.flush();
         Scanner.start(); // 未启动则启动, 已启动则按新的规则开关重新匹配并重扫
         if (IS_TOP) {
