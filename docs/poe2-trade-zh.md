@@ -49,3 +49,11 @@ https://raw.githubusercontent.com/LINKKDON/scripts/main/userscripts/poe2-trade-z
 - 翻译核心是 `translate()`，查找顺序：整句 → 大小写不敏感 → 模板 → 内置总表（`BULK` / `BULK_EXTRA`）→ `Bonded:` 前缀。
 - 新增译名：整句或模板加到 `BULK_EXTRA`；界面文字加到 `UI`。
 - 繁体模式下用 `SIMP` 简体字集拦截 poe2db 偶尔混进来的简体字。
+
+## 数据来源与声明
+
+- 本脚本是非官方的第三方工具，与 Grinding Gear Games 无关。Path of Exile 及其游戏文本的权利归 Grinding Gear Games 所有。
+- 译名数据取自 [poe2db.tw](https://poe2db.tw)：脚本运行时会向它请求 `/us` 与 `/tw` 页面，并把英文和繁体对齐生成词典；部分译名（如符文、部分传奇名）已内置在脚本里。
+- 抓取行为：每页间隔 500ms，多个标签页只有一个负责抓取，遇到 429/5xx 会暂停 30 分钟；词典缓存 7 天。
+- 单次抓取结果超过 5MB 会被丢弃；自有词典地址必须是 https。
+- 内置词缀表（BULK）的来源与再分发授权还没有确认，所以本仓库暂未附带许可证。

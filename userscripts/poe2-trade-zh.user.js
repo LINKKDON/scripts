@@ -1,8 +1,11 @@
 // ==UserScript==
 // @name         POE2 国际服市集汉化（poe2db 数据源，繁体）
 // @namespace    local.poe2.trade.zh
-// @version      0.8.8
+// @version      0.8.9
 // @description  运行时从 poe2db 的 /us 与 /tw（繁体）页面对齐生成词典，翻译国际服市集，含筛选条件，支持中文输入反查
+// @author       LINKKDON
+// @homepageURL  https://github.com/LINKKDON/scripts
+// @supportURL   https://github.com/LINKKDON/scripts/issues
 // @match        https://www.pathofexile.com/trade2*
 // @run-at       document-start
 // @grant        GM_xmlhttpRequest
@@ -60,6 +63,7 @@
   const setCfg = (c) => GM_setValue('cfg_v3', c);
   const LANG = 'tw'; // 仅繁体
   const CACHE_KEY = 'dict_cache_v3_tw';
+  const CACHE_VER = 2; // 词典数据/对齐算法有变化时加一，旧缓存会被丢弃重抓
   try { if (GM_getValue('dict_cache_v3_cn', null)) GM_setValue('dict_cache_v3_cn', null); } catch (e) {} // 清掉旧的简体缓存
 
   // 界面固定文字与筛选条件：原创翻译 [英文, 简体, 繁体]；英文里的 # 表示数字
@@ -507,12 +511,14 @@
   // ---------- poe2db 抓取与对齐 ----------
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+  const MAX_BODY = 5 * 1024 * 1024; // 抓取结果超过 5MB 直接丢弃，避免异常页面拖垮解析
   function gmGet(url, json) {
     return new Promise((resolve, reject) => {
       GM_xmlhttpRequest({
         method: 'GET', url, timeout: 90000,
         onload: (r) => {
           if (r.status !== 200) return reject(new Error(url + ' -> HTTP ' + r.status));
+          if ((r.responseText || '').length > MAX_BODY) return reject(new Error('response too large: ' + url));
           if (!json) return resolve(r.responseText);
           try { resolve(JSON.parse(r.responseText)); } catch (e) { reject(e); }
         },
@@ -524,7 +530,7 @@
 
   const ENT = { '&amp;': '&', '&lt;': '<', '&gt;': '>', '&quot;': '"', '&#39;': "'", '&nbsp;': ' ' };
   const decode = (s) => s.replace(/&(amp|lt|gt|quot|#39|nbsp);/g, (m) => ENT[m]);
-  const toLines = (h) => decode(h.replace(/<br\s*\/?>/gi, '\n').replace(/<[^>]+>/g, ''))
+  const toLines = (h) => decode(h.replace(/<br\s*\/?>/gi, '\n').replace(/<[^<>]*>/g, ''))
     .split('\n').map((x) => x.replace(/\s+/g, ' ').trim()).filter(Boolean);
 
   // 取出页面里 new ModsView({...}) 的 JSON 参数
@@ -566,14 +572,14 @@
   // 2) 链接：同一 slug 在 /us 与 /cn(/tw) 页面里指向同一对象，链接文字即英中对照
   function linkMap(html) {
     const m = new Map();
-    const re = /<a\s[^>]*?href="([^"#?/]+)"[^>]*>([^<]{1,80})<\/a>/g;
+    const re = /<a\s[^>]{0,200}?href="([^"#?/]{1,200})"[^>]{0,200}>([^<]{1,80})<\/a>/g;
     let x;
     while ((x = re.exec(html))) {
       const t = decode(x[2]).replace(/\s+/g, ' ').trim();
       if (t && !m.has(x[1])) m.set(x[1], t);
     }
     // 传奇物品链接：<a href="/tw/Slug"><span class="uniqueName">名称</span> <span class="uniqueTypeLine">基底</span></a>，href 带语言前缀且内含 span
-    const ru = /<a\s[^>]*?href="\/(?:us|tw|cn)\/([^"#?\/]+)"[^>]*>\s*<span class="uniqueName">([^<]{1,80})<\/span>(?:\s*<span class="uniqueTypeLine">([^<]{1,80})<\/span>)?/g;
+    const ru = /<a\s[^>]{0,200}?href="\/(?:us|tw|cn)\/([^"#?\/]{1,200})"[^>]{0,200}>\s*<span class="uniqueName">([^<]{1,80})<\/span>(?:\s*<span class="uniqueTypeLine">([^<]{1,80})<\/span>)?/g;
     while ((x = ru.exec(html))) {
       const n = decode(x[2]).replace(/\s+/g, ' ').trim();
       if (n && !m.has(x[1])) m.set(x[1], n);
@@ -627,7 +633,7 @@
   // 符文页的词条是 implicitMod/enchantMod/bondedMod/property 这类 div：中英文页同序同类，按顺序对齐
   const DIV_PAGES = new Set(['Runes']);
   function alignDivs(enHtml, zhHtml) {
-    const re = /<div class="(implicitMod|enchantMod|bondedMod|explicitMod|property)">([\s\S]*?)<\/div>/g;
+    const re = /<div class="(implicitMod|enchantMod|bondedMod|explicitMod|property)">([\s\S]{0,4000}?)<\/div>/g;
     const grab = (h) => { const o = []; let m; re.lastIndex = 0; while ((m = re.exec(h))) o.push([m[1], m[2]]); return o; };
     const a = grab(enHtml), b = grab(zhHtml);
     if (!a.length || a.length !== b.length) return 0;
@@ -659,14 +665,17 @@
   }
 
   function save() {
-    GM_setValue(CACHE_KEY, { t: cacheT, done: [...done], exact: [...exact], tpl: [...tpl] });
+    GM_setValue(CACHE_KEY, { v: CACHE_VER, t: cacheT, done: [...done], exact: [...exact], tpl: [...tpl] });
   }
 
   async function crawl() {
     const cfg = getCfg();
     const todo = cfg.pages.filter((p) => !done.has(p));
     let i = 0;
-    for (const p of todo) {
+    // 多标签页只让一个页面抓取；上次遇到 429/5xx 后暂停 30 分钟
+    const canCrawl = todo.length > 0 && Date.now() >= GM_getValue('crawl_pause_until', 0) && Date.now() - GM_getValue('crawl_lock', 0) > 180000;
+    for (const p of (canCrawl ? todo : [])) {
+      GM_setValue('crawl_lock', Date.now());
       i++;
       try {
         const r = await buildFromPage(p);
@@ -675,14 +684,17 @@
         if (i % 8 === 0) { save(); schedule(document.body || document.documentElement); } // 每 8 页存盘/重扫一次，结尾还会再存一次
       } catch (e) {
         console.warn('[poe2-zh] ' + p + ' 失败:', e.message);
+        if (/HTTP (429|5\d\d)/.test(e.message)) { GM_setValue('crawl_pause_until', Date.now() + 30 * 60 * 1000); console.warn('[poe2-zh] poe2db 限流或故障，暂停抓取 30 分钟'); break; }
       }
       await sleep(FETCH_GAP);
     }
+    if (canCrawl) GM_setValue('crawl_lock', 0);
     for (const url of cfg.dictUrls) {
+      if (!/^https:\/\//.test(url)) { console.warn('[poe2-zh] 自有词典必须是 https 地址:', url); continue; }
       try {
         const d = await gmGet(url, true);
-        Object.entries(d.exact || {}).forEach(([k, v]) => exact.set(k, v));
-        Object.entries(d.templates || {}).forEach(([k, v]) => addUi(k, v));
+        Object.entries(d.exact || {}).forEach(([k, v]) => { if (typeof v === 'string') exact.set(k, v); });
+        Object.entries(d.templates || {}).forEach(([k, v]) => { if (typeof v === 'string') addUi(k, v); });
       } catch (e) { console.warn('[poe2-zh] 词典加载失败:', e.message); }
     }
     save();
@@ -692,7 +704,7 @@
 
   async function init(force) {
     const cache = force ? null : GM_getValue(CACHE_KEY, null);
-    if (cache && cache.t && Date.now() - cache.t < CACHE_TTL) {
+    if (cache && cache.t && cache.v === CACHE_VER && Date.now() - cache.t < CACHE_TTL) {
       cacheT = cache.t;
       (cache.done || []).forEach((p) => done.add(p));
       (cache.exact || []).forEach(([k, v]) => { if (!hasSimp(v)) exact.set(k, v); });
@@ -703,8 +715,8 @@
     // 内置界面/筛选词典优先级最高，每次都覆盖到缓存之上
     UI.forEach(([en, , tw]) => addUi(en, tw));
     EXTRA_UNIQ.concat(RUNE_NAMES).forEach(([en, tw]) => addUi(en, tw));
-    RUNE_DICT.exact.forEach(([k, v]) => { if (!hasSimp(v) && !exact.has(k)) exact.set(k, v); });
-    RUNE_DICT.tpl.forEach(([k, v]) => { if (!hasSimp(v) && !tpl.has(k)) tpl.set(k, v); });
+    RUNE_DICT.exact.forEach(([k, v]) => { if (!hasSimp(v)) exact.set(k, v); });
+    RUNE_DICT.tpl.forEach(([k, v]) => { if (!hasSimp(v)) tpl.set(k, v); });
     loadBulk();
     ready = true;
     console.log('[poe2-zh] 词典就绪(' + LANGS[LANG].name + '，缓存): exact=' + exact.size + ', templates=' + tpl.size + '，已抓取页面 ' + done.size);
