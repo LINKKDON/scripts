@@ -1,6 +1,6 @@
 # POE2 国际服市集汉化（繁体）
 
-在 Path of Exile 2 国际服交易网站（`https://www.pathofexile.com/trade2*`）上把界面、筛选条件、词缀、物品名翻译成繁体中文，并支持在搜索框 / 词缀筛选框里直接输入中文反查英文词条。
+在 Path of Exile 2 国际服交易网站（`https://www.pathofexile.com/trade2*`，以及新站 `https://pathofexile2.com/trade*`；两者接口路径不同，脚本会按当前页面自动选择 `/api/trade2/` 或 `/api/trade/`）上把界面、筛选条件、词缀、物品名翻译成繁体中文，并支持在搜索框 / 词缀筛选框里直接输入中文反查英文词条。
 
 ## 安装 / 更新
 

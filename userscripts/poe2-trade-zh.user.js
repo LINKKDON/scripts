@@ -1,9 +1,11 @@
 // ==UserScript==
 // @name         POE2 国际服市集汉化（poe2db 数据源，繁体）
 // @namespace    local.poe2.trade.zh
-// @version      0.9.2
+// @version      0.9.3
 // @description  运行时从 poe2db 的 /us 与 /tw（繁体）页面对齐生成词典，翻译国际服市集，含筛选条件，支持中文输入反查
 // @match        https://www.pathofexile.com/trade2*
+// @match        https://pathofexile2.com/trade*
+// @match        https://www.pathofexile2.com/trade*
 // @run-at       document-start
 // @grant        GM_xmlhttpRequest
 // @grant        GM_getValue
@@ -57,6 +59,8 @@
   };
   const setCfg = (c) => GM_setValue('cfg_v3', c);
   const LANG = 'tw'; // 仅繁体
+  // 旧站是 /trade2/ + /api/trade2/，pathofexile2.com 新站是 /trade/ + /api/trade/
+  const API = /^\/trade2(\/|$)/.test(location.pathname) ? '/api/trade2/data/' : '/api/trade/data/';
   const CACHE_KEY = 'dict_cache_v3_tw';
   try { if (GM_getValue('dict_cache_v3_cn', null)) GM_setValue('dict_cache_v3_cn', null); } catch (e) {} // 清掉旧的简体缓存
 
@@ -746,7 +750,7 @@
     try {
       const set = new Set();
       for (const u of ['items', 'static', 'stats']) {
-        const r = await fetch('/api/trade2/data/' + u, { credentials: 'include' });
+        const r = await fetch(API + u, { credentials: 'include' });
         const j = await r.json();
         (j.result || []).forEach((g) => (g.entries || []).forEach((e) => {
           for (const k of ['name', 'type', 'text']) if (e[k]) set.add(vkey(e[k]));
@@ -873,7 +877,7 @@
   });
   GM_registerMenuCommand('控制台输出筛选条件清单（标出未翻译项）', async () => {
     try {
-      const r = await fetch('/api/trade2/data/filters', { credentials: 'include' });
+      const r = await fetch(API + 'filters', { credentials: 'include' });
       const j = await r.json();
       const all = [];
       (j.result || []).forEach((g) => {
